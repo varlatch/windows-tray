@@ -129,15 +129,20 @@ internal sealed class SettingsWindow : Window
         Closed += (_, _) => app.Changed -= Refresh;
     }
 
+    private static string Informational =>
+        typeof(SettingsWindow).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "?";
+
+    /// <summary>"0.1.0": the running app's version, without its revision.</summary>
+    public static string ShortVersion => Informational.Split('+', 2)[0];
+
     /// <summary>"Varlatch for Windows 0.1.0 (97d7b10)".</summary>
     public static string AppVersion
     {
         get
         {
-            var informational = typeof(SettingsWindow).Assembly
-                .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
-                .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "?";
-            var parts = informational.Split('+', 2);
+            var parts = Informational.Split('+', 2);
             return "Varlatch for Windows " + parts[0] + (parts.Length > 1 && parts[1].Length > 0 ? $" ({parts[1]})" : "");
         }
     }

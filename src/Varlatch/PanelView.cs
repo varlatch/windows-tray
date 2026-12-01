@@ -97,7 +97,7 @@ internal sealed class PanelView
         Grid.SetRow(bottom, 3);
         Root.Children.Add(bottom);
 
-        // Footer: the CLI version (and a newer one), Settings, and Quit.
+        // Footer: the app and CLI versions (and a newer CLI), Settings, and Quit.
         var footer = new Grid { Padding = new Thickness(16, 6, 8, 6) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -161,12 +161,12 @@ internal sealed class PanelView
 
         if (store.CliVersion is { } cli)
         {
-            version.Text = $"CLI {cli}";
+            version.Text = $"App {SettingsWindow.ShortVersion} · CLI {cli}";
             versionUpdate.Text = app.AvailableRelease is { } newer ? $" · {newer} available" : "";
         }
         else
         {
-            version.Text = store.NodeVersion is null ? "" : $"Node.js {store.NodeVersion}";
+            version.Text = $"App {SettingsWindow.ShortVersion}" + (store.NodeVersion is null ? "" : $" · Node.js {store.NodeVersion}");
             versionUpdate.Text = "";
         }
     }

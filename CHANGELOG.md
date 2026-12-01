@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The panel's footer shows the app's version** next to the CLI's, as
+  `App 0.2.0 · CLI 0.54.1`. It shows even when the CLI is missing.
+
 ## 0.2.0 (2026-11-25)
 
 Ready for Varlatch 0.50.0, whose CLI is `varlatch.exe` instead of a file
