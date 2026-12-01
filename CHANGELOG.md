@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-01)
 
 - **The panel's footer shows the app's version** next to the CLI's, as
   `App 0.2.0 · CLI 0.54.1`. It shows even when the CLI is missing.
