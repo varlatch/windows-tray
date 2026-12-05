@@ -1,16 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-05)
 
 - **Open links in a chosen browser profile** (Varlatch ADR-0073), with a
-  Varlatch CLI that has `varlatch browser`. Each server's row shows the
-  picture of the browser profile its links open in; a click opens a picker
-  with **Inherit default**, **System default**, the profiles in use, and
-  **All profiles…** with a filter, **Hide** and **Show hidden**, plus
-  **Open in an app window**. The header's picture is the default choice,
-  for release notes and servers without their own. The choice is stored by
-  the CLI (`browser set` and `unset`); hidden profiles are this app's own
-  display preference.
+  Varlatch CLI that has `varlatch browser` (0.58.0 or newer). Each
+  server's row shows the picture of the browser profile its links open in;
+  a click opens a picker with **Inherit default**, **System default**, the
+  profiles in use, and **All profiles…** with a filter, **Hide** and
+  **Show hidden**, plus **Open in an app window**. The header's picture is
+  the default choice, for release notes and servers without their own. The
+  choice is stored by the CLI (`browser set` and `unset`); hidden profiles
+  are this app's own display preference.
 - The dashboard, sign-in links (**Open link**, a second **Log in**, the
   device sign-in's address) and release notes open through
   `varlatch browser open`, with the link on the CLI's standard input. A
