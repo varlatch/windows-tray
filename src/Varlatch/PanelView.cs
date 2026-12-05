@@ -33,6 +33,11 @@ internal sealed class PanelView
     private readonly Border trayHint;
     private Button? addServer;
     private bool connecting;
+    /// <summary>The default choice's avatar, in the header (ADR-0073).</summary>
+    private readonly BrowserChoiceButton defaultAvatar;
+    private readonly BrowserPicker picker;
+    /// <summary>The browser picker shown: under a server's row, or the default's under the header.</summary>
+    private BrowserTarget? pickerTarget;
 
     public Grid Root { get; }
 
@@ -46,6 +51,12 @@ internal sealed class PanelView
             Render();
         });
         trayHint = TrayHint();
+        defaultAvatar = new BrowserChoiceButton(() => TogglePicker(BrowserTarget.DefaultChoice));
+        picker = new BrowserPicker(app, () =>
+        {
+            pickerTarget = null;
+            Render();
+        });
 
         Root = new Grid { Width = Width };
         Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -75,7 +86,8 @@ internal sealed class PanelView
         header.Children.Add(name);
         verify = Button("Verify", app.Verify, tip: "Check each stored credential with its server");
         dashboard = Button("Dashboard", () => app.OpenDashboard());
-        var headerButtons = Buttons(true, verify, dashboard);
+        // The default choice: release notes, and servers without a choice of their own.
+        var headerButtons = Buttons(true, defaultAvatar.Root, verify, dashboard);
         Grid.SetColumn(headerButtons, 2);
         header.Children.Add(headerButtons);
         Root.Children.Add(header);
@@ -125,6 +137,22 @@ internal sealed class PanelView
     public void Closed()
     {
         connecting = false;
+        pickerTarget = null;
+    }
+
+    /// <summary>Opens the picker for <paramref name="target"/>, or closes it when it is the one open.</summary>
+    private void TogglePicker(BrowserTarget target)
+    {
+        if (pickerTarget == target)
+        {
+            pickerTarget = null;
+        }
+        else
+        {
+            pickerTarget = target;
+            picker.Open(target);
+        }
+        Render();
     }
 
     public void Render()
@@ -138,8 +166,21 @@ internal sealed class PanelView
         verify.IsEnabled = !store.Verifying;
         verify.Content = store.Verifying ? VerifyingContent() : "Verify";
         ToolTipService.SetToolTip(dashboard, $"Open {(store.KnownServer is { } known ? Sessions.Host(known) : "the server")} in your browser");
+        var browser = app.Browser;
+        if (!browser.Capable
+            || (pickerTarget is BrowserTarget.Server open && store.CliState is CliState.Ready && !store.Servers.Any(s => s.Server == open.Url)))
+        {
+            pickerTarget = null;
+        }
+        defaultAvatar.Root.Visibility = browser.Capable ? Visibility.Visible : Visibility.Collapsed;
+        if (browser.Capable) defaultAvatar.Update(browser.State, BrowserTarget.DefaultChoice, pickerTarget is BrowserTarget.Default);
 
         var children = new List<UIElement>();
+        if (pickerTarget is BrowserTarget.Default)
+        {
+            picker.Render();
+            children.Add(picker.Root);
+        }
         if (store.VerifyError is { } error)
         {
             verifyError.Text = error;
@@ -221,9 +262,16 @@ internal sealed class PanelView
         var servers = store.Servers;
         foreach (var server in servers)
         {
-            if (!rows.TryGetValue(server.Server, out var row)) rows[server.Server] = row = new SessionRow(app);
-            row.Update(server, store.ProbeFor(server), now);
+            if (!rows.TryGetValue(server.Server, out var row))
+                rows[server.Server] = row = new SessionRow(app, url => TogglePicker(new BrowserTarget.Server(url)));
+            var target = new BrowserTarget.Server(server.Server);
+            row.Update(server, store.ProbeFor(server), now, pickerOpen: pickerTarget == target);
             yield return row.Root;
+            if (pickerTarget == target)
+            {
+                picker.Render();
+                yield return picker.Root;
+            }
         }
         foreach (var gone in rows.Keys.Except(servers.Select(s => s.Server)).ToList()) rows.Remove(gone);
 
@@ -322,7 +370,7 @@ internal sealed class PanelView
             "your server's address to install the CLI version your server runs, and checks the download before installing it.",
             false,
             Button("Install in Terminal", app.InstallCli, accent: true),
-            Button("Learn more", () => app.Open("https://github.com/varlatch/varlatch/blob/main/docs/getting-started.md")));
+            Button("Learn more", () => app.OpenExternal("https://github.com/varlatch/varlatch/blob/main/docs/getting-started.md")));
         var stack = (StackPanel)view.Children[1];
         var looked = Caption("Looked for it in " + List(searched.Select(Abbreviated).ToList())
                              + ". Installed somewhere else? Set its path in Settings.");
@@ -356,7 +404,7 @@ internal sealed class PanelView
             CliUpdateWay.Winget => "Update: run winget upgrade varlatch.",
             _ => "Update it the way you installed it.",
         };
-        var buttons = new List<UIElement> { Button("Release notes", () => app.Open(ReleaseChecker.ReleaseUrl(release))) };
+        var buttons = new List<UIElement> { Button("Release notes", () => app.OpenReleaseNotes(release)) };
         if (app.UpdatesInTerminal) buttons.Add(Button("Update in Terminal", () => app.UpdateCli(release)));
         var view = Message(Glyphs.Download, $"CLI {release} is available", detail, false, buttons.ToArray());
         ((FontIcon)view.Children[0]).Style = Style("VarlatchExpiringGlyph");
@@ -416,13 +464,16 @@ internal sealed class SessionRow
     private readonly Button more;
     private readonly ProgressRing busy = Spinner();
     private readonly StackPanel actions;
+    /// <summary>The avatar of the browser profile its links open in, which opens the picker.</summary>
+    private readonly BrowserChoiceButton avatar;
     private ServerStatus server = new("");
 
     public Grid Root { get; } = new() { Padding = new Thickness(16, 6, 10, 6), ColumnSpacing = 10, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent) };
 
-    public SessionRow(AppController app)
+    public SessionRow(AppController app, Action<string> togglePicker)
     {
         this.app = app;
+        avatar = new BrowserChoiceButton(() => togglePicker(server.Server));
         Root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         Root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -445,7 +496,7 @@ internal sealed class SessionRow
         more = IconButton(Glyphs.More, "More", () => { });
         more.Flyout = Menu();
         Root.ContextFlyout = Menu();
-        actions = Buttons(true, renew, more, busy);
+        actions = Buttons(true, renew, avatar.Root, more, busy);
         actions.Spacing = 4;
         actions.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(actions, 2);
@@ -453,9 +504,12 @@ internal sealed class SessionRow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(dot, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
     }
 
-    public void Update(ServerStatus status, Probe? result, DateTimeOffset now)
+    public void Update(ServerStatus status, Probe? result, DateTimeOffset now, bool pickerOpen = false)
     {
         server = status;
+        var browser = app.Browser;
+        avatar.Root.Visibility = browser.Capable ? Visibility.Visible : Visibility.Collapsed;
+        if (browser.Capable) avatar.Update(browser.State, new BrowserTarget.Server(status.Server), pickerOpen);
         var health = status.Health(now);
         host.Text = Sessions.Host(status.Server);
         ToolTipService.SetToolTip(host, status.Server);
@@ -538,6 +592,7 @@ internal sealed class PendingSignInCard
     private readonly TextBlock expiry = Caption("");
     private readonly StackPanel buttons = Buttons(true);
     private readonly Button openLink;
+    private readonly HyperlinkButton openDefault;
     private readonly Button otherDevice;
     private readonly Button copyCode;
     private readonly Button openDevice;
@@ -558,7 +613,25 @@ internal sealed class PendingSignInCard
         top.Children.Add(Spinner());
         top.Children.Add(heading);
         content.Children.Add(top);
-        content.Children.Add(instructions);
+        // "Finish in your browser.", and once, whatever is chosen for the
+        // server, the system's default browser instead.
+        var line = new Grid { ColumnSpacing = 6 };
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        instructions.VerticalAlignment = VerticalAlignment.Center;
+        line.Children.Add(instructions);
+        openDefault = new HyperlinkButton
+        {
+            Content = "Open in default browser",
+            FontSize = 12,
+            Padding = new Thickness(2, 0, 2, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        openDefault.Click += (_, _) => app.OpenSignInLink(system: true);
+        ToolTipService.SetToolTip(openDefault, "Open the sign-in page in the system's default browser instead");
+        Grid.SetColumn(openDefault, 1);
+        line.Children.Add(openDefault);
+        content.Children.Add(line);
 
         qrFrame = new Border { Style = Style("VarlatchQrFrame"), Child = qr, VerticalAlignment = VerticalAlignment.Center };
         device.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -573,10 +646,8 @@ internal sealed class PendingSignInCard
         device.Children.Add(codeStack);
         content.Children.Add(device);
 
-        openLink = Button("Open link", () =>
-        {
-            if (state is SignInState.Browser { Link: { } link }) app.Open(link);
-        }, tip: "Open the sign-in page again, for when it opened in the wrong browser");
+        openLink = Button("Open link", () => app.OpenSignInLink(),
+                          tip: "Open the sign-in page again, for when it opened in the wrong browser");
         otherDevice = Button("Other device", () =>
         {
             if (state.Target is { } server) app.SignInFromAnotherDevice(server);
@@ -584,7 +655,8 @@ internal sealed class PendingSignInCard
         copyCode = Button("Copy code", CopyCode);
         openDevice = Button("Open link", () =>
         {
-            if (state is SignInState.Device { Code: { } c }) app.Open(c.VerificationUri);
+            // In the browser chosen for the server being signed in to.
+            if (state is SignInState.Device { Code: { } c } d) app.OpenLink(c.VerificationUri, new OpenTarget.Server(d.Server));
         }, tip: "Open the address here, to approve in this browser");
         cancel = Button("Cancel", app.CancelSignIn);
         content.Children.Add(buttons);
@@ -611,14 +683,18 @@ internal sealed class PendingSignInCard
                 instructions.Text = "Finish in your browser.";
                 device.Visibility = Visibility.Collapsed;
                 openLink.IsEnabled = browser.Link is not null;
+                openDefault.Visibility = app.Browser.Capable ? Visibility.Visible : Visibility.Collapsed;
+                openDefault.IsEnabled = browser.Link is not null;
                 shown.Add(openLink);
                 if (app.DeviceSignIn) shown.Add(otherDevice);
                 break;
             case SignInState.Device { Code: null }:
+                openDefault.Visibility = Visibility.Collapsed;
                 instructions.Text = "Getting a sign-in code…";
                 device.Visibility = Visibility.Collapsed;
                 break;
             case SignInState.Device { Code: { } c }:
+                openDefault.Visibility = Visibility.Collapsed;
                 instructions.Text = "On any device, such as a phone: open this address, sign in with your passkey, and enter the code.";
                 device.Visibility = Visibility.Visible;
                 address.Text = DisplayAddress(c.VerificationUri);

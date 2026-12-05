@@ -72,6 +72,14 @@
                 <Setter Property="FontSize" Value="16" />
                 <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
             </Style>
+            <Style x:Key="VarlatchPrimaryGlyph" TargetType="FontIcon">
+                <Setter Property="FontSize" Value="16" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+            </Style>
+            <Style x:Key="VarlatchAccentGlyph" TargetType="FontIcon">
+                <Setter Property="FontSize" Value="16" />
+                <Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Style>
             <Style x:Key="VarlatchExpiringGlyph" TargetType="FontIcon">
                 <Setter Property="FontSize" Value="16" />
                 <Setter Property="Foreground" Value="{ThemeResource VarlatchExpiringBrush}" />

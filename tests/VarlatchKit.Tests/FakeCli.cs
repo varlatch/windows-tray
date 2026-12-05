@@ -51,6 +51,22 @@ public sealed class FakeCli
     public void Set(Dictionary<string, string> variables) =>
         File.WriteAllText(Path.Combine(Dir, "fake.json"), JsonSerializer.Serialize(variables));
 
+    /// <summary>What <c>browser list --json</c> prints.</summary>
+    public void SetBrowserList(string json) => File.WriteAllText(Path.Combine(Dir, "browser-list.json"), json);
+
+    /// <summary>What <c>browser open --json</c> prints.</summary>
+    public void SetOpenResult(string json) => File.WriteAllText(Path.Combine(Dir, "open.json"), json);
+
+    /// <summary>What the last <c>browser open --url-stdin</c> read on its standard input.</summary>
+    public string? OpenedStdin
+    {
+        get
+        {
+            var path = Path.Combine(Dir, "opened-stdin");
+            return File.Exists(path) ? File.ReadAllText(path) : null;
+        }
+    }
+
     public IReadOnlyList<string> Calls => Lines("calls.log");
 
     public IReadOnlyList<string> EnvironmentSeen => Lines("env.log");

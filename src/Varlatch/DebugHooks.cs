@@ -10,7 +10,8 @@ namespace Varlatch;
 /// directory whenever it changes, and <c>Varlatch.exe --debug &lt;name&gt;</c>
 /// runs these: dump-state, open-panel, close-panel, settings, refresh, and
 /// these actions on the first server shown (or the one "Log in" would use):
-/// sign-in, device, cancel, verify, logout; quit; check-releases (when the
+/// sign-in, device, cancel, verify, logout; browser-refresh (whether the CLI
+/// has <c>browser</c>, and the choices); quit; check-releases (when the
 /// once-an-hour rule allows), check-releases-now, and install-cli (opens
 /// Terminal).
 /// </summary>
@@ -46,6 +47,7 @@ internal static class DebugHooks
             case "device" when first is not null: app.SignInFromAnotherDevice(first); break;
             case "cancel": app.CancelSignIn(); break;
             case "verify": app.Verify(); break;
+            case "browser-refresh": app.RefreshBrowser(); break;
             case "logout" when first is not null: app.Logout(first); break;
             case "quit": app.Quit(); return;
             case "check-releases": app.CheckReleases(TimeSpan.Zero); break;
@@ -84,6 +86,13 @@ internal static class DebugHooks
         sheet.Save(Path.Combine(AppPaths.StateDirectory, "tray-icons.png"), System.Drawing.Imaging.ImageFormat.Png);
         Record("tray-icons", string.Join(", ", states));
     }
+
+    /// <summary>A sign-in's state without its link.</summary>
+    public static string Redacted(SignInState state) => state switch
+    {
+        SignInState.Browser b => $"Browser {{ Server = {b.Server}, Link = {(b.Link is null ? "none yet" : "held")} }}",
+        _ => state.ToString(),
+    };
 
     /// <summary>Keeps the last values of something that happened, such as the notifications posted.</summary>
     public static void Record(string key, string value)
@@ -134,7 +143,14 @@ internal static class DebugHooks
             ["hiddenServers"] = store.AllServers.Count - store.Servers.Count,
             ["knownServer"] = store.KnownServer ?? "",
             ["rememberedServers"] = new JsonArray(store.Memory.Servers.Select(s => (JsonNode)s).ToArray()),
-            ["signIn"] = app.SignIn.State.ToString(),
+            // Never the sign-in link: it holds the callback's nonce.
+            ["signIn"] = Redacted(app.SignIn.State),
+            // Whether `browser` is there, and how much it lists; never a
+            // profile's name, account or picture.
+            ["browserCapable"] = app.Browser.Capable,
+            ["browserInstallations"] = new JsonArray(app.Browser.State.Installations
+                .Select(i => (JsonNode)$"{i.Install}: {i.Profiles.Count} profiles").ToArray()),
+            ["browserHiddenProfiles"] = app.Browser.Hidden.Pairs.Count,
             ["deviceSignIn"] = app.DeviceSignIn,
             ["availableRelease"] = app.AvailableRelease?.ToString() ?? "",
             ["releaseCache"] = JsonSerializer.Serialize(app.Releases.Cache),
