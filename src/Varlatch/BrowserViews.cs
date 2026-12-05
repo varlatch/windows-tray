@@ -350,8 +350,11 @@ internal sealed class BrowserPicker
         var hidden = app.Browser.Hidden.Pairs;
         yield return filter;
         var full = state.FullRows(filter.Text, hidden, showHidden);
-        if (full.Count == 0) yield return noMatch;
+        // The panel's own children stay the same while the filter is typed in
+        // (the empty message lives inside the list, Show hidden collapses), so
+        // the focused filter box is never taken out of the tree.
         var kept = new List<UIElement>();
+        if (full.Count == 0) kept.Add(noMatch);
         foreach (var row in full)
         {
             var pair = row.Pair;
@@ -367,14 +370,12 @@ internal sealed class BrowserPicker
         SetChildren(allList, kept);
         yield return allScroll;
         var count = state.HiddenCount(hidden);
-        if (count > 0)
-        {
-            updating = true;
-            showHiddenSwitch.OnContent = showHiddenSwitch.OffContent = $"Show hidden ({count})";
-            showHiddenSwitch.IsOn = showHidden;
-            updating = false;
-            yield return showHiddenSwitch;
-        }
+        updating = true;
+        showHiddenSwitch.OnContent = showHiddenSwitch.OffContent = $"Show hidden ({count})";
+        showHiddenSwitch.IsOn = showHidden;
+        updating = false;
+        showHiddenSwitch.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        yield return showHiddenSwitch;
     }
 
     private static string Key(ProfilePair pair) => pair.Install + "/" + pair.Directory;
