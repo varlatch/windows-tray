@@ -102,6 +102,16 @@ internal sealed class Notifier
         Record($"[{category}] {outcome.Text}");
     }
 
+    /// <summary>
+    /// A link opened in the default browser instead of the chosen one, or a
+    /// browser choice that could not be changed. Never holds the link.
+    /// </summary>
+    public void PostBrowser(string message, bool error)
+    {
+        Show(error ? "Browser" : "Chosen browser not used", message, $"action={Action.Open}", [], sound: error, "browser", "browser");
+        Record($"[browser] {message}");
+    }
+
     public void PostLogout(string server, string message, bool succeeded)
     {
         Show(succeeded ? "Logged out" : "Log out failed", message, Args(Action.Open, server), [], sound: !succeeded,
@@ -244,7 +254,7 @@ internal sealed class Notifier
                 controller.UpdateCli(update);
                 break;
             case Action.Notes when version is { } notes:
-                controller.Open(ReleaseChecker.ReleaseUrl(notes));
+                controller.OpenReleaseNotes(notes);
                 break;
             default:
                 controller.ShowPanel();

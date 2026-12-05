@@ -9,6 +9,10 @@
 //   probe.json   what `status --probe --json` prints (status.json when missing)
 //   fake.json    variables read on every call, so a running app's fake can
 //                change behavior without a restart: {"FAKE_LOGIN_RC": "1"}
+//   browser-list.json  what `browser list --json` prints (none when missing)
+//   browser/     the browser choices `browser set` stores, one file each
+//   opened-stdin what the last `browser open --url-stdin` read
+//   open.json    what `browser open --json` prints (default: chosen)
 //
 // and these variables, from fake.json or the environment, choose how things
 // end:
@@ -21,6 +25,9 @@
 //   FAKE_START_FAIL   set: `login --start` is refused
 //   FAKE_WAIT         approve | pending-once | deny | expire | hang
 //   FAKE_LOGOUT_FAIL  set: logout fails
+//   FAKE_NO_BROWSER   set: act like a CLI from before `browser`
+//   FAKE_LIST_RC      `browser list`'s exit status (default 0)
+//   FAKE_SET_FAIL     set: `browser set` and `unset` are refused
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -61,6 +68,17 @@ async function main() {
     case "--help":
       out("Usage: varlatch <command>");
       return 0;
+    case "help":
+      if (args[1] === "browser" && !set("FAKE_NO_BROWSER")) {
+        out("Usage:");
+        out("  varlatch browser list [--json]");
+        out("  varlatch browser open (--server <url> | --default | --system) (<url> | --url-stdin) [--json]");
+      } else {
+        out("Usage: varlatch <command> [options]");
+      }
+      return 0;
+    case "browser":
+      return browser();
     case "status": {
       if (set("FAKE_NO_STATUS")) {
         err("Usage: varlatch <command> [options]");
@@ -135,6 +153,82 @@ async function main() {
   out(`Logged in to ${server || "https://vl.example.com"} (server 0.15.1, API v1).`);
   if (set("FAKE_REVOKE_FAIL")) err("varlatch: previous credential not revoked (network error); it may remain live.");
   return 0;
+}
+
+// `varlatch browser`, as the Go CLI answers it, with the choices in files.
+async function browser() {
+  if (set("FAKE_NO_BROWSER")) {
+    err("varlatch: unknown command browser");
+    return 64;
+  }
+  const store = path.join(dir, "browser");
+  fs.mkdirSync(store, { recursive: true });
+  // One file per choice: "default", or the server's address, hex-encoded.
+  const target = server ? Buffer.from(server).toString("hex") : "default";
+  const file = (name) => path.join(store, name);
+  switch (args[1]) {
+    case "list": {
+      const rc = Number(vars.FAKE_LIST_RC || 0);
+      if (rc !== 0) {
+        err("varlatch browser list: cannot read the browsers");
+        return rc;
+      }
+      process.stdout.write(read("browser-list.json") ?? '{"version":1,"installations":[]}\n');
+      return 0;
+    }
+    case "show": {
+      let source;
+      let stored = null;
+      if (fs.existsSync(file(target))) {
+        source = target === "default" ? "default" : "server";
+        stored = JSON.parse(fs.readFileSync(file(target), "utf8"));
+      } else if (fs.existsSync(file("default"))) {
+        source = "default";
+        stored = JSON.parse(fs.readFileSync(file("default"), "utf8"));
+      }
+      out(json(stored ? { source, ...stored } : { source: "system", install: "system" }));
+      return 0;
+    }
+    case "set":
+    case "unset": {
+      if (set("FAKE_SET_FAIL")) {
+        err(`varlatch browser ${args[1]}: not inside agent-safe run r1`);
+        return 78;
+      }
+      if (args[1] === "unset") {
+        fs.rmSync(file(target), { force: true });
+        return 0;
+      }
+      let install = "";
+      let profile = "";
+      let app = false;
+      for (let i = 2; i < args.length; i++) {
+        if (args[i] === "--server" || args[i] === "--profile") {
+          if (args[i] === "--profile") profile = args[i + 1];
+          i++;
+        } else if (args[i] === "--app") app = true;
+        else if (args[i] !== "--default") install = args[i];
+      }
+      const entry = install === "system" ? { install } : profile ? { install, profile, app } : { install, app };
+      fs.writeFileSync(file(target), JSON.stringify(entry));
+      return 0;
+    }
+    case "open": {
+      const chunks = [];
+      for await (const chunk of process.stdin) chunks.push(chunk);
+      fs.writeFileSync(path.join(dir, "opened-stdin"), Buffer.concat(chunks));
+      const result = read("open.json");
+      if (result !== null) {
+        process.stdout.write(result);
+        return result.includes('"none"') ? 1 : 0;
+      }
+      out(json({ opened: "chosen", install: "chrome", profile: "Profile 1", app: false }));
+      return 0;
+    }
+    default:
+      err("varlatch browser: unknown subcommand");
+      return 64;
+  }
 }
 
 main().then((code) => {

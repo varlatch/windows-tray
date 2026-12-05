@@ -23,6 +23,8 @@ internal sealed class AppController
     public SettingsFile Settings { get; } = new(Path.Combine(AppPaths.StateDirectory, "settings.json"));
     public SessionStore Store { get; private set; } = null!;
     public SignInController SignIn { get; private set; } = null!;
+    /// <summary>Which browser profile opens links (ADR-0073).</summary>
+    public BrowserController Browser { get; private set; } = null!;
     public ReleaseChecker Releases { get; } = new(Path.Combine(AppPaths.StateDirectory, "update.json"));
     public Notifier Notifier { get; } = new();
     public TrayIcon Tray { get; private set; } = null!;
@@ -55,6 +57,7 @@ internal sealed class AppController
 
         Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory);
         SignIn = new SignInController(() => Store.ResolveCli());
+        Browser = new BrowserController(() => Store.ResolveCli(), OpenWithWindows, AppPaths.StateDirectory);
         Panel = new PanelWindow(this);
         Tray = new TrayIcon();
         Tray.Clicked += () => TogglePanel();
@@ -80,8 +83,28 @@ internal sealed class AppController
             Notifier.Post(outcome, DeviceSignIn);
         };
         SignIn.Finished += () => _ = Store.RefreshAsync();
-        // The CLI prints the sign-in page's address; the app opens it.
-        SignIn.LinkFound += (_, link) => Open(link);
+        // The CLI prints the sign-in page's address; the app opens it, in
+        // the browser chosen for the server being signed in to.
+        SignIn.LinkFound += (server, link) => OpenLink(link, new OpenTarget.Server(server));
+        Browser.Changed += Announce;
+        Browser.Notice += (message, error) => Notifier.PostBrowser(message, error);
+        IReadOnlyList<string> browserServers = [];
+        Store.PropertyChanged += (_, e) =>
+        {
+            // A new CLI may have `browser`, or lose it (asked once per
+            // version); a server signed in to, or gone, has its own choice.
+            if (e.PropertyName == nameof(SessionStore.CliVersion))
+            {
+                RefreshBrowser();
+            }
+            else if (e.PropertyName == nameof(SessionStore.AllServers))
+            {
+                var servers = Store.Servers.Select(s => s.Server).ToList();
+                if (servers.SequenceEqual(browserServers)) return;
+                browserServers = servers;
+                RefreshBrowser();
+            }
+        };
 
         Releases.NewRelease += version => Notifier.PostRelease(version, Store.CliVersion, UpdateWay);
         Releases.Changed += Announce;
@@ -330,6 +353,7 @@ internal sealed class AppController
         {
             ApplyPendingMigrations();
             await RefreshAll();
+            await RefreshBrowserAsync();
             CheckReleases(ReleaseRules.PanelMaxAge);
             if (Store.CliState is CliState.NodeMissing) _ = CheckNativeTargetOnceAsync();
         }
@@ -347,7 +371,19 @@ internal sealed class AppController
     /// <summary>Signs in to <paramref name="server"/> in the browser (renewing is the same). While a sign-in waits, opens its link again.</summary>
     public void SignInTo(string server)
     {
-        if (SignIn.SignIn(server, Store.Preferences.TtlArguments) is { } link) Open(link);
+        // The link again, in the browser chosen for the server that sign-in is for.
+        if (SignIn.SignIn(server, Store.Preferences.TtlArguments) is { } link && SignIn.State is SignInState.Browser pending)
+            OpenLink(link, new OpenTarget.Server(pending.Server));
+    }
+
+    /// <summary>
+    /// The pending browser sign-in's link again: in its server's choice, or
+    /// with <paramref name="system"/>, in the system's default browser once.
+    /// </summary>
+    public void OpenSignInLink(bool system = false)
+    {
+        if (SignIn.State is not SignInState.Browser { Link: { } link } pending) return;
+        OpenLink(link, system ? OpenTarget.SystemDefault : new OpenTarget.Server(pending.Server));
     }
 
     /// <summary>Device sign-in (<c>login --start</c> / <c>--wait</c>) arrived in CLI 0.14.0.</summary>
@@ -383,20 +419,41 @@ internal sealed class AppController
 
     public void Verify() => _ = Store.VerifyAsync();
 
-    /// <summary>The server's dashboard is the server's own address.</summary>
+    /// <summary>The server's dashboard is the server's own address, opened in the server's choice.</summary>
     public void OpenDashboard(string? server = null)
     {
-        if ((server ?? Store.KnownServer) is { } address) Open(address);
+        if ((server ?? Store.KnownServer) is { } address) OpenLink(address, new OpenTarget.Server(address));
     }
 
-    /// <summary>Opens an http(s) address in the default browser.</summary>
-    public void Open(string address)
+    /// <summary>
+    /// A dashboard, sign-in or release-notes link, through <c>varlatch browser
+    /// open</c> (the link on its standard input), or the app's own opener
+    /// with a CLI without <c>browser</c>.
+    /// </summary>
+    public void OpenLink(string link, OpenTarget target) => _ = Browser.OpenAsync(link, target);
+
+    /// <summary>A release's notes, in the default choice.</summary>
+    public void OpenReleaseNotes(ReleaseVersion version) => OpenLink(ReleaseChecker.ReleaseUrl(version), OpenTarget.DefaultChoice);
+
+    /// <summary>Any other web page (not a server's, not release notes): the default browser, as before.</summary>
+    public void OpenExternal(string address)
+    {
+        if (BrowserController.IsWebLink(address)) OpenWithWindows(address);
+    }
+
+    /// <summary>The app's own opener for http(s) links: the default browser.</summary>
+    private static void OpenWithWindows(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || (uri.Scheme != "https" && uri.Scheme != "http")) return;
         OpenUri(uri.AbsoluteUri);
     }
 
     /// <summary>Opens a URI with whatever Windows has for it: a browser, or Settings for <c>ms-settings:</c>.</summary>
+    /// <remarks>
+    /// A failure is logged without the URI, which can be a sign-in link with
+    /// its callback's nonce, and without the exception's message, which
+    /// repeats it.
+    /// </remarks>
     public static void OpenUri(string uri)
     {
         try
@@ -405,8 +462,19 @@ internal sealed class AppController
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            Log.Write($"cannot open {uri}: {e.Message}");
+            var scheme = uri.IndexOf(':') is var colon and > 0 and < 16 ? uri[..colon] : "a";
+            var code = e is System.ComponentModel.Win32Exception w ? $" (error {w.NativeErrorCode})" : "";
+            Log.Write($"cannot open {scheme} link: {e.GetType().Name}{code}");
         }
+    }
+
+    /// <summary>Whether the CLI has <c>browser</c> (asked once per version), then the choices again.</summary>
+    public void RefreshBrowser() => _ = RefreshBrowserAsync();
+
+    private async Task RefreshBrowserAsync()
+    {
+        await Browser.CheckCapabilityAsync(Store.CliVersion);
+        await Browser.RefreshAsync(Store.Servers.Select(s => s.Server).ToList());
     }
 
     public void Copy(string text)
@@ -467,7 +535,7 @@ internal sealed class AppController
     {
         if (Winget is not { } winget)
         {
-            Open("https://nodejs.org/en/download");
+            OpenExternal("https://nodejs.org/en/download");
             return;
         }
         Terminal.Run("Installing Node.js with winget",
@@ -530,7 +598,7 @@ internal sealed class AppController
     {
         if (!UpdatesInTerminal || Store.CliCommand is not { } command)
         {
-            Open(ReleaseChecker.ReleaseUrl(version));
+            OpenReleaseNotes(version);
             return;
         }
         IReadOnlyList<string> run;

@@ -35,15 +35,18 @@ public sealed record CliResult(int ExitCode, string Stdout = "", string Stderr =
 }
 
 /// <summary>
-/// One run of the CLI: separate stdout and stderr, stdin closed, no console
-/// window, an optional timeout, and a way to stop it with everything it
-/// started. Never blocks the caller; <see cref="WaitAsync"/> completes once
-/// the process has exited and its output is read.
+/// One run of the CLI: separate stdout and stderr, stdin closed (or given
+/// some text, then closed), no console window, an optional timeout, and a
+/// way to stop it with everything it started. Never blocks the caller;
+/// <see cref="WaitAsync"/> completes once the process has exited and its
+/// output is read.
 /// </summary>
 /// <remarks>
 /// Every process runs in the app's job object, which ends them all when the
 /// app does, even when it crashes: a sign-in the app started must not
-/// outlive it.
+/// outlive it. The job lets a process start another outside it on purpose
+/// (breakaway): the browser that <c>varlatch browser open</c> starts must
+/// outlive the app.
 /// </remarks>
 public sealed class CliProcess
 {
@@ -52,6 +55,7 @@ public sealed class CliProcess
 
     private readonly Process process = new();
     private readonly Action<string>? onStdout;
+    private readonly string? input;
     private readonly object gate = new();
     private readonly StringBuilder stdout = new();
     private readonly StringBuilder stderr = new();
@@ -65,12 +69,20 @@ public sealed class CliProcess
     /// Gets everything printed to stdout so far, each time more arrives, on a
     /// background thread: for the browser sign-in's address.
     /// </param>
+    /// <param name="input">
+    /// Written to standard input as UTF-8, which is then closed: for a link
+    /// that must stay off every process's command line, such as a sign-in
+    /// link with its callback's nonce. Never logged. Null closes standard
+    /// input at once.
+    /// </param>
     public CliProcess(string executable, IReadOnlyList<string> arguments,
-                      IReadOnlyDictionary<string, string> environment, Action<string>? onStdout = null)
+                      IReadOnlyDictionary<string, string> environment, Action<string>? onStdout = null,
+                      string? input = null)
     {
         Executable = executable;
         Arguments = arguments;
         this.onStdout = onStdout;
+        this.input = input;
         var info = process.StartInfo;
         info.FileName = executable;
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
@@ -79,6 +91,7 @@ public sealed class CliProcess
         info.RedirectStandardInput = true;
         info.RedirectStandardOutput = true;
         info.RedirectStandardError = true;
+        info.StandardInputEncoding = new UTF8Encoding(false);
         info.StandardOutputEncoding = new UTF8Encoding(false);
         info.StandardErrorEncoding = new UTF8Encoding(false);
         info.Environment.Clear();
@@ -108,7 +121,9 @@ public sealed class CliProcess
             return;
         }
         JobObject.Shared.Add(process);
-        process.StandardInput.Close();
+        var stdin = process.StandardInput;
+        if (input is null) stdin.Close();
+        else _ = Task.Run(() => Write(stdin, input));
         var outTask = Reader(process.StandardOutput, isStdout: true);
         var errTask = Reader(process.StandardError, isStdout: false);
         _ = Finish(outTask, errTask);
@@ -120,6 +135,28 @@ public sealed class CliProcess
                 lock (gate) timedOut = true;
                 Terminate();
             }, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="text"/> to standard input, then closes it, so
+    /// the CLI sees the end of its input. Off the caller's thread: a pipe
+    /// only takes so much before the CLI reads it.
+    /// </summary>
+    private static void Write(StreamWriter stdin, string text)
+    {
+        try
+        {
+            stdin.Write(text);
+            stdin.Flush();
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException)
+        {
+            // The CLI exited before reading it all; its result says so.
+        }
+        finally
+        {
+            try { stdin.Close(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
         }
     }
 
@@ -203,9 +240,10 @@ public sealed class CliProcess
 
     /// <summary>Runs a command to the end.</summary>
     public static Task<CliResult> RunAsync(string executable, IReadOnlyList<string> arguments,
-                                           IReadOnlyDictionary<string, string> environment, TimeSpan? timeout)
+                                           IReadOnlyDictionary<string, string> environment, TimeSpan? timeout,
+                                           string? input = null)
     {
-        var process = new CliProcess(executable, arguments, environment);
+        var process = new CliProcess(executable, arguments, environment, input: input);
         process.Start(timeout);
         return process.WaitAsync();
     }

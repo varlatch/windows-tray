@@ -117,6 +117,11 @@ internal static class Ui
     /// <summary>Segoe Fluent Icons.</summary>
     public static class Glyphs
     {
+        public const string Globe = "\uE774";
+        public const string Window = "\uE8A7";
+        public const string CheckMark = "\uE73E";
+        public const string ChevronRight = "\uE76C";
+        public const string ChevronDown = "\uE70D";
         public const string More = "";
         public const string Settings = "";
         public const string Power = "";

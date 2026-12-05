@@ -67,7 +67,42 @@ notification. Renewing is signing in again: the CLI revokes the credential
 it replaces only after the new one is verified and saved, so a cancelled or
 failed sign-in never signs you out. Quitting the app cancels a sign-in it
 started, and so does the app ending in any other way: every CLI process it
-starts runs in a job object that Windows closes with it.
+starts runs in a job object that Windows closes with it. A browser that
+`varlatch browser open` starts is started outside that job, so it stays
+open when the app quits.
+
+## Open links in a browser profile
+
+If you keep work and personal browser profiles apart, the passkey you need
+may be in another profile than the one Windows opens. With a Varlatch CLI
+that has `varlatch browser` (Chrome, Chromium, Edge and Brave), you choose
+which browser and profile opens each server's links. The choice lives in
+the CLI, so `varlatch login` in a terminal uses it too.
+
+Each server's row shows the picture of the profile its links open in (the
+account picture, or a coloured circle with the profile's first letter; a
+globe for the system's default browser). Click it to choose: **Inherit
+default**, **System default**, the profiles already in use, or **All
+profiles…**, which lists every profile with its browser, name, account and
+directory, with a filter. **Open in an app window** opens the server's own
+pages (the dashboard and the sign-in page) in a window without tabs; a
+small window mark on the picture shows it is on. The picture in the
+panel's header is the default choice: for release notes and for servers
+without a choice of their own.
+
+**Hide** leaves a profile out of the full list (**Show hidden** brings it
+back). Hiding only tidies this app's list: it never changes where links
+open, and a profile in use always shows. The app keeps the hidden profiles
+as browser and directory pairs in `hidden-profiles.json` in its state
+directory, and forgets one once the CLI lists that browser without it.
+
+The dashboard, sign-in links and release notes open through
+`varlatch browser open`, which gets the link on its standard input, never
+on a command line. If the chosen browser or profile cannot be used, the
+link opens in the default browser and a notification says why. While a
+browser sign-in waits, **Open in default browser** opens its page in the
+system's default browser once. With a CLI that has no `browser` command,
+none of this shows and links open in the default browser as before.
 
 ## First run
 
@@ -165,8 +200,14 @@ than the CLI you have; never more than once an hour.
 
 The app keeps its own files in `%LOCALAPPDATA%\Varlatch for Windows`:
 `settings.json`, `servers.json` (the servers you used, so **Log in** has a
-target after a full logout), `update.json`, and `log.txt` (what went
-wrong, for a bug report; never a credential, which the app never sees).
+target after a full logout), `update.json`, `hidden-profiles.json` (the
+browser profiles you hid, as browser and directory pairs), and `log.txt`
+(what went wrong, for a bug report; never a credential, which the app never
+sees, and never a link it opens). The browsers and profiles come from
+`varlatch browser list --json`, which reads only the browsers' profile
+lists; their names, accounts and pictures stay in the panel and are never
+logged or written anywhere by the app. A profile's picture is read into
+memory only, after checking that it is a plain file of at most 1 MiB.
 
 ## Settings
 
@@ -280,8 +321,8 @@ them (default: the latest `v*` tag).
 - `tests/VarlatchKit.Tests`: the tests (xUnit), including the macOS app's,
   ported. `tests/fake-varlatch.cjs` stands in for the CLI there and for
   trying the app without a server: set **CLI path** to it and give it a
-  directory with a `status.json` in `FAKE_VARLATCH_DIR`. See the script for
-  the rest.
+  directory with a `status.json` (and, for the browser choice, a
+  `browser-list.json`) in `FAKE_VARLATCH_DIR`. See the script for the rest.
 - `scripts/make-icons.ps1` makes the icons in `src/Varlatch/Assets` from
   the marks in `assets/`.
 
@@ -293,7 +334,7 @@ To check the running app without clicking through it, set `"debugHooks":
 true` in `settings.json`. It then keeps its state in `debug-state.json` next
 to it, and `Varlatch.exe --debug <name>` runs `dump-state`, `open-panel`,
 `close-panel`, `settings`, `refresh`, `sign-in`, `device`, `cancel`,
-`verify`, `logout`, `quit`, `check-releases`, `check-releases-now`,
+`verify`, `logout`, `browser-refresh`, `quit`, `check-releases`, `check-releases-now`,
 `install-cli`, or `tray-icons` (every state of the tray icon, in
 `tray-icons.png`); the actions use the first server shown.
 

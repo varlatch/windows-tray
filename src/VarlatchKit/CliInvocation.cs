@@ -9,19 +9,22 @@ public sealed record CliInvocation(CliCommand Command, IReadOnlyDictionary<strin
         return this with { Environment = environment };
     }
 
-    /// <summary>A run of the CLI with <paramref name="arguments"/>, not started yet.</summary>
-    public CliProcess Process(IReadOnlyList<string> arguments, Action<string>? onStdout = null)
+    /// <summary>
+    /// A run of the CLI with <paramref name="arguments"/>, not started yet;
+    /// <paramref name="input"/> goes to its standard input.
+    /// </summary>
+    public CliProcess Process(IReadOnlyList<string> arguments, Action<string>? onStdout = null, string? input = null)
     {
-        var process = new CliProcess(Command.Executable, [.. Command.Prefix, .. arguments], Environment, onStdout);
+        var process = new CliProcess(Command.Executable, [.. Command.Prefix, .. arguments], Environment, onStdout, input);
         if (Unsafe(arguments) is { } argument)
             process.Refuse($"cannot pass \"{argument}\" to {Path.GetFileName(Command.Path)}. Set the CLI path in Settings to the file it runs.");
         return process;
     }
 
     /// <summary>Runs the CLI with <paramref name="arguments"/> to the end.</summary>
-    public Task<CliResult> RunAsync(IReadOnlyList<string> arguments, TimeSpan? timeout)
+    public Task<CliResult> RunAsync(IReadOnlyList<string> arguments, TimeSpan? timeout, string? input = null)
     {
-        var process = Process(arguments);
+        var process = Process(arguments, input: input);
         process.Start(timeout);
         return process.WaitAsync();
     }
