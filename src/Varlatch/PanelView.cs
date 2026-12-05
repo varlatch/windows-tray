@@ -461,7 +461,10 @@ internal sealed class SessionRow
     private readonly TextBlock detail = Caption("");
     private readonly TextBlock probe = Caption("");
     private readonly Button renew;
+    /// <summary>A remote renewal request of the person's own, after an outcome (ADR-0074).</summary>
+    private readonly Button askOnPhone;
     private readonly Button more;
+    private readonly RenewalLines renewal;
     private readonly ProgressRing busy = Spinner();
     private readonly StackPanel actions;
     /// <summary>The avatar of the browser profile its links open in, which opens the picker.</summary>
@@ -487,16 +490,20 @@ internal sealed class SessionRow
         line.Children.Add(detail);
         line.Children.Add(probe);
         text.Children.Add(line);
+        renewal = new RenewalLines(app, () => server.Server);
+        text.Children.Add(renewal.Root);
         Grid.SetColumn(text, 1);
         Root.Children.Add(text);
 
         // Renewing is signing in again: the CLI revokes the old credential
         // only once the new one is saved.
         renew = Button("Renew", () => app.SignInTo(server.Server));
+        askOnPhone = Button("Ask on phone", () => app.AskOnPhone(server.Server),
+                            tip: "Ask for more time on another device, such as your phone");
         more = IconButton(Glyphs.More, "More", () => { });
         more.Flyout = Menu();
         Root.ContextFlyout = Menu();
-        actions = Buttons(true, renew, avatar.Root, more, busy);
+        actions = Buttons(true, askOnPhone, renew, avatar.Root, more, busy);
         actions.Spacing = 4;
         actions.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(actions, 2);
@@ -541,7 +548,14 @@ internal sealed class SessionRow
         renew.Visibility = !loggingOut && app.SignIn.IsIdle ? Visibility.Visible : Visibility.Collapsed;
         renew.Content = health == SessionHealth.Expired ? "Log in" : "Renew";
         ToolTipService.SetToolTip(renew, health == SessionHealth.Expired ? null : "Sign in again for a fresh session");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Root, $"{host.Text}, {detail.Text}{probe.Text}");
+
+        var remote = app.Renewal.Row(status, now);
+        renewal.Update(remote, now);
+        askOnPhone.Visibility = !loggingOut && remote.ShowAskOnPhone ? Visibility.Visible : Visibility.Collapsed;
+        askOnPhone.IsEnabled = remote.AskOnPhoneEnabled;
+        ToolTipService.SetToolTip(askOnPhone, remote.AskOnPhoneNote ?? "Ask for more time on another device, such as your phone");
+        var spoken = remote.Waiting ? ", " + RenewalText.Waiting : remote.OutcomeText is { } said ? ", " + said : "";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Root, $"{host.Text}, {detail.Text}{probe.Text}{spoken}");
     }
 
     /// <summary>Made again each time it opens, so it matches what can be done now.</summary>
@@ -558,6 +572,25 @@ internal sealed class SessionRow
             }
             menu.Items.Add(Item("Open dashboard", () => app.OpenDashboard(server.Server)));
             menu.Items.Add(Item("Copy address", () => app.Copy(server.Server)));
+            var remote = app.Renewal.Row(server, DateTimeOffset.Now);
+            if (remote.ShowToggle)
+            {
+                // Remote renewal: on/off (ADR-0074). Turning it on asks for a
+                // confirmation with a passkey on the phone.
+                var on = remote.ToggleOn;
+                var toggle = new ToggleMenuFlyoutItem
+                {
+                    Text = on ? "Remote renewal: on" : "Remote renewal: off",
+                    IsChecked = on,
+                    IsEnabled = !remote.ToggleBusy,
+                };
+                ToolTipService.SetToolTip(toggle, on
+                    ? "Stop this session's requests from another device"
+                    : "Let this session ask for more time from your phone");
+                toggle.Click += (_, _) => app.SetRemoteRenewal(server.Server, !on);
+                menu.Items.Add(new MenuFlyoutSeparator());
+                menu.Items.Add(toggle);
+            }
             menu.Items.Add(new MenuFlyoutSeparator());
             menu.Items.Add(Item("Log out", () => app.Logout(server.Server)));
         };
@@ -569,6 +602,129 @@ internal sealed class SessionRow
         var item = new MenuFlyoutItem { Text = text };
         item.Click += (_, _) => click();
         return item;
+    }
+}
+
+/// <summary>
+/// A row's remote renewal lines (ADR-0074): a request waiting for approval
+/// (a click opens its page in the server's browser choice) with Cancel; the
+/// last outcome; the enrollment's confirmation; an earlier chain still being
+/// ended, with Clean up now. Made once, shown and hidden as things change.
+/// </summary>
+internal sealed class RenewalLines
+{
+    private readonly AppController app;
+    private readonly Func<string> server;
+    private readonly StackPanel waiting = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
+    private readonly HyperlinkButton waitingLink;
+    private readonly TextBlock waitingText = Caption(RenewalText.Waiting);
+    private readonly HyperlinkButton cancel;
+    private readonly ProgressRing cancelling = Spinner(12);
+    private readonly TextBlock outcome = Caption("");
+    private readonly StackPanel confirm = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
+    private readonly HyperlinkButton confirmLink;
+    private readonly HyperlinkButton stop;
+    private readonly TextBlock toggleMessage = Caption("", error: true);
+    private readonly StackPanel chain = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
+    private readonly HyperlinkButton cleanUp;
+    private readonly ProgressRing cleaning = Spinner(12);
+    private readonly TextBlock cleanupMessage = Caption("", error: true);
+    private string? waitingUrl;
+    private string? confirmUrl;
+
+    public StackPanel Root { get; } = new() { Spacing = 1 };
+
+    public RenewalLines(AppController app, Func<string> server)
+    {
+        this.app = app;
+        this.server = server;
+        waitingLink = Link(RenewalText.Waiting, () =>
+        {
+            if (waitingUrl is { } page) app.OpenRenewalPage(server(), page);
+        }, "Open the request page");
+        cancel = Link("Cancel", () => app.CancelRenewal(server()), "Cancel the request");
+        waiting.Children.Add(Spinner(12));
+        waiting.Children.Add(waitingLink);
+        waiting.Children.Add(waitingText);
+        waiting.Children.Add(cancel);
+        waiting.Children.Add(cancelling);
+        Root.Children.Add(waiting);
+
+        outcome.TextWrapping = TextWrapping.Wrap;
+        Root.Children.Add(outcome);
+
+        confirmLink = Link(RenewalText.ConfirmEnrollment, () =>
+        {
+            if (confirmUrl is { } page) app.OpenRenewalPage(server(), page);
+        }, "Open the confirmation page here; or confirm it on your phone");
+        stop = Link("Stop", () => app.StopEnrolling(server()), "Stop waiting; turning it on again resumes it");
+        confirm.Children.Add(Spinner(12));
+        confirm.Children.Add(confirmLink);
+        confirm.Children.Add(stop);
+        Root.Children.Add(confirm);
+        toggleMessage.TextWrapping = TextWrapping.Wrap;
+        Root.Children.Add(toggleMessage);
+
+        var chainText = Caption(RenewalText.ChainEndPending);
+        chainText.TextWrapping = TextWrapping.Wrap;
+        chainText.VerticalAlignment = VerticalAlignment.Center;
+        cleanUp = Link("Clean up now", app.CleanUpRenewals, "Try ending this machine's earlier sessions on the server now");
+        chain.Children.Add(chainText);
+        chain.Children.Add(cleanUp);
+        chain.Children.Add(cleaning);
+        Root.Children.Add(chain);
+        cleanupMessage.TextWrapping = TextWrapping.Wrap;
+        Root.Children.Add(cleanupMessage);
+    }
+
+    private static HyperlinkButton Link(string text, Action click, string tip)
+    {
+        var link = new HyperlinkButton
+        {
+            Content = new TextBlock { Text = text, FontSize = 12, TextWrapping = TextWrapping.Wrap },
+            Padding = new Thickness(2, 0, 2, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        link.Click += (_, _) => click();
+        ToolTipService.SetToolTip(link, tip);
+        return link;
+    }
+
+    private static Visibility Shown(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
+
+    public void Update(RenewalRow row, DateTimeOffset now)
+    {
+        Root.Visibility = Shown(row.Visible);
+        if (!row.Visible) return;
+
+        waitingUrl = row.WaitingUrl;
+        waiting.Visibility = Shown(row.Waiting || row.Cancelling);
+        waitingLink.Visibility = Shown(waitingUrl is not null);
+        waitingText.Visibility = Shown(waitingUrl is null);
+        cancel.Visibility = Shown(row.CanCancel);
+        cancelling.Visibility = Shown(row.Cancelling);
+        cancelling.IsActive = row.Cancelling;
+
+        outcome.Text = row.OutcomeText is { } said
+            ? said + (row.AskOnPhoneNote is { } note ? ". " + note : "")
+            : "";
+        outcome.Style = Style(row.OutcomeIsError ? "VarlatchErrorText" : "VarlatchCaptionText");
+        outcome.TextWrapping = TextWrapping.Wrap;
+        outcome.Visibility = Shown(row.OutcomeText is not null);
+
+        confirmUrl = row.ConfirmUrl;
+        confirm.Visibility = Shown(row.ToggleBusy && confirmUrl is not null);
+        ((TextBlock)confirmLink.Content).Text = RenewalText.ConfirmEnrollment
+            + (row.ConfirmExpiresAt is { } at && at > now ? $" (expires in {Math.Max(1, (int)(at - now).TotalMinutes)}m)" : "");
+        toggleMessage.Text = row.ToggleMessage ?? "";
+        toggleMessage.Visibility = Shown(row.ToggleMessage is not null);
+
+        chain.Visibility = Shown(row.ChainEndPending);
+        cleanUp.Visibility = Shown(row.CanCleanUp);
+        cleaning.Visibility = Shown(row.CleaningUp);
+        cleaning.IsActive = row.CleaningUp;
+        cleanupMessage.Text = row.CleanupMessage ?? "";
+        cleanupMessage.Visibility = Shown(row.CleanupMessage is not null);
     }
 }
 

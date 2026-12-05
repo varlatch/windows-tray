@@ -25,6 +25,8 @@ internal sealed class AppController
     public SignInController SignIn { get; private set; } = null!;
     /// <summary>Which browser profile opens links (ADR-0073).</summary>
     public BrowserController Browser { get; private set; } = null!;
+    /// <summary>Renewing a session from another device, such as a phone (ADR-0074).</summary>
+    public RemoteRenewalController Renewal { get; private set; } = null!;
     public ReleaseChecker Releases { get; } = new(Path.Combine(AppPaths.StateDirectory, "update.json"));
     public Notifier Notifier { get; } = new();
     public TrayIcon Tray { get; private set; } = null!;
@@ -58,6 +60,7 @@ internal sealed class AppController
         Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory);
         SignIn = new SignInController(() => Store.ResolveCli());
         Browser = new BrowserController(() => Store.ResolveCli(), OpenWithWindows, AppPaths.StateDirectory);
+        Renewal = new RemoteRenewalController(() => Store.ResolveCli());
         Panel = new PanelWindow(this);
         Tray = new TrayIcon();
         Tray.Clicked += () => TogglePanel();
@@ -88,6 +91,22 @@ internal sealed class AppController
         SignIn.LinkFound += (server, link) => OpenLink(link, new OpenTarget.Server(server));
         Browser.Changed += Announce;
         Browser.Notice += (message, error) => Notifier.PostBrowser(message, error);
+        // Remote renewal reads nothing on its own: each status read says
+        // what to run (ADR-0074 Decision 9).
+        Renewal.Changed += Announce;
+        Renewal.Finished += (result, automatic) => Post(() => Notifier.PostRenewal(result, automatic));
+        Renewal.NeedsRefresh += () => Post(() => _ = Store.RefreshAsync());
+        // The request page shows up in `status --json` once the CLI has sent the request.
+        Renewal.Started += server => Post(() =>
+        {
+            After(TimeSpan.FromSeconds(2), () => _ = Store.RefreshAsync());
+            After(TimeSpan.FromSeconds(6), () => _ = Store.RefreshAsync());
+        });
+        Store.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SessionStore.CliVersion)) _ = Renewal.CheckCapabilityAsync(Store.CliVersion);
+            else if (e.PropertyName == nameof(SessionStore.AllServers)) Renewal.Evaluate(Store.Servers);
+        };
         IReadOnlyList<string> browserServers = [];
         Store.PropertyChanged += (_, e) =>
         {
@@ -419,6 +438,27 @@ internal sealed class AppController
 
     public void Verify() => _ = Store.VerifyAsync();
 
+    // Remote renewal (ADR-0074)
+
+    /// <summary><b>Ask on phone</b>: a remote renewal request of the person's own.</summary>
+    public void AskOnPhone(string server)
+    {
+        if (Store.Servers.FirstOrDefault(s => s.Server == server) is { } status) Renewal.AskOnPhone(status);
+    }
+
+    public void CancelRenewal(string server) => _ = Renewal.CancelAsync(server);
+
+    /// <summary>The Remote renewal switch: <c>remote-renewal enable</c> or <c>disable</c>.</summary>
+    public void SetRemoteRenewal(string server, bool on) => _ = Renewal.SetEnrolledAsync(server, on);
+
+    public void StopEnrolling(string server) => Renewal.StopEnrolling(server);
+
+    /// <summary><b>Clean up now</b>: <c>session cleanup</c>.</summary>
+    public void CleanUpRenewals() => _ = Renewal.CleanUpAsync();
+
+    /// <summary>A request or confirmation page, in the browser chosen for the server (ADR-0073), or as links open without it.</summary>
+    public void OpenRenewalPage(string server, string page) => OpenLink(page, new OpenTarget.Server(server));
+
     /// <summary>The server's dashboard is the server's own address, opened in the server's choice.</summary>
     public void OpenDashboard(string? server = null)
     {
@@ -490,8 +530,10 @@ internal sealed class AppController
     {
         if (quitting) return;
         quitting = true;
-        // A sign-in the app started must not outlive it.
+        // A sign-in the app started must not outlive it, nor a wait for a
+        // remote renewal (its request stays with the CLI).
         SignIn?.Cancel(quietly: true);
+        Renewal?.StopAll();
         Store?.Stop();
         releaseTimer?.Stop();
         settingsWatcher?.Dispose();

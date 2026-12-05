@@ -166,6 +166,50 @@ them the app works the same, just silently.
 Servers on `localhost` or `127.*` are left out unless **Show localhost
 servers** is on.
 
+## Renew from your phone
+
+With a Varlatch CLI that has `varlatch session renew --remote` (Varlatch
+ADR-0074), a session can ask you for more time from another device, such
+as your phone, while you are away from this PC. Nothing here talks to the
+server itself: the app runs the CLI, which signs each request with this
+machine's own key.
+
+- **Turn it on per server:** **Remote renewal: off** in a row's **⋯** runs
+  `varlatch session remote-renewal enable`. The row then shows **Confirm
+  remote renewal on your phone** until you confirm it with a passkey on
+  the page the CLI gives (a click opens it here, in the server's browser
+  choice); **Stop** stops waiting, and turning it on again picks up the
+  same confirmation. If the CLI refuses (a session stored from a token or
+  an OIDC sign-in, a session an older CLI stored, an administrator who
+  blocked it, a server too old for it, an agent-safe run), the row says
+  why. **Remote renewal: on** turns it off again with `remote-renewal
+  disable`.
+- **Automatic request:** once a session that has it on is expiring, or
+  expired less than 24 hours ago, the app runs
+  `varlatch session renew --remote --wait --json` once for that session.
+  While it waits, the row shows **Waiting for approval on another
+  device** (a click opens the request page in the server's browser
+  choice) and **Cancel**, which runs `session renew --remote --cancel`.
+  Approve it on your phone and the renewed session is stored. A request
+  still waiting when the app starts is picked up again.
+- **After an outcome:** the row says how it ended (denied, expired,
+  cancelled, refused and why, or that this machine has to sign in again).
+  The app does not ask again on its own for that session: the CLI records
+  the outcome, and the app keeps nothing of it. **Ask on phone** asks
+  again by hand, next to **Renew** (signing in here); when the server says
+  when you may ask again, the button waits until then and says so.
+- **Finishing sign-out:** after a sign-out or a new sign-in while the
+  server could not be reached, the row shows "Finishing sign-out when the
+  server is reachable" and **Clean up now**, which runs
+  `varlatch session cleanup`.
+
+Turning it off keeps the machine's key (the CLI needs it to finish or end
+what is under way), so `varlatch status --json` still says the session is
+enrolled; the switch shows **off** for that session for as long as the app
+runs. With a CLI without these commands none of this shows, and quitting
+the app ends a request's wait but never the request: the next CLI command
+that reaches the server finishes it.
+
 ## Updates
 
 With **Check for new CLI releases** on, the panel's footer shows when a
@@ -192,7 +236,8 @@ The app runs `varlatch status --json` on a timer. That command reads
 state; it makes no network requests and never uses a stored credential.
 The app never reads the credentials file itself. The only network requests
 are the ones you start with a click (sign in, renew, verify, log out,
-install) and, with **Check for new CLI releases** on, an anonymous request
+install), the remote renewal requests it runs through the CLI for sessions
+you turned that on for, and, with **Check for new CLI releases** on, an anonymous request
 for the latest release to GitHub's API, cached in `update.json`. That check
 runs twice a day in the background, again when you open the panel and the
 last one is over an hour old, and when the cache names an older release
@@ -322,7 +367,9 @@ them (default: the latest `v*` tag).
   ported. `tests/fake-varlatch.cjs` stands in for the CLI there and for
   trying the app without a server: set **CLI path** to it and give it a
   directory with a `status.json` (and, for the browser choice, a
-  `browser-list.json`) in `FAKE_VARLATCH_DIR`. See the script for the rest.
+  `browser-list.json`) in `FAKE_VARLATCH_DIR`. Each server in `status.json`
+  can carry a `remoteRenewal` object; `FAKE_RENEW`, `FAKE_ENABLE` and the
+  other variables in the script choose how remote renewal ends.
 - `scripts/make-icons.ps1` makes the icons in `src/Varlatch/Assets` from
   the marks in `assets/`.
 
@@ -334,7 +381,8 @@ To check the running app without clicking through it, set `"debugHooks":
 true` in `settings.json`. It then keeps its state in `debug-state.json` next
 to it, and `Varlatch.exe --debug <name>` runs `dump-state`, `open-panel`,
 `close-panel`, `settings`, `refresh`, `sign-in`, `device`, `cancel`,
-`verify`, `logout`, `browser-refresh`, `quit`, `check-releases`, `check-releases-now`,
+`verify`, `logout`, `browser-refresh`, `ask-on-phone`, `cancel-renewal`,
+`remote-renewal-on`, `remote-renewal-off`, `cleanup`, `quit`, `check-releases`, `check-releases-now`,
 `install-cli`, or `tray-icons` (every state of the tray icon, in
 `tray-icons.png`); the actions use the first server shown.
 
