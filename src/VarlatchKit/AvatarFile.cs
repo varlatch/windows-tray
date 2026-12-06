@@ -8,7 +8,8 @@ namespace VarlatchKit;
 /// <summary>
 /// The avatar load check (ADR-0073 Amendment 2): just before loading, the
 /// path is checked again without following links: its file name is exactly
-/// <c>Google Profile Picture.png</c>, and it is a regular file (not a
+/// <c>Google Profile Picture.png</c> or Edge's
+/// <c>Edge Profile Picture.png</c>, and it is a regular file (not a
 /// symbolic link, junction or other reparse point) of at most 1 MiB. The
 /// bytes are read into memory only; neither they nor the path go to a log,
 /// a temporary file or a disk cache, including in an error.
@@ -16,6 +17,7 @@ namespace VarlatchKit;
 public static partial class AvatarFile
 {
     public const string Name = "Google Profile Picture.png";
+    private const string EdgeName = "Edge Profile Picture.png";
     public const int MaxBytes = 1 << 20;
 
     /// <summary>
@@ -36,7 +38,7 @@ public static partial class AvatarFile
         {
             return null;
         }
-        return Path.GetFileName(path) == Name ? path : null;
+        return Path.GetFileName(path) is Name or EdgeName ? path : null;
     }
 
     /// <summary>The picture's bytes, or null when the check fails or it cannot be read.</summary>

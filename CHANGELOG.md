@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Edge profile pictures.** A signed-in Edge profile now shows its account
+  picture instead of a letter, with a Varlatch CLI that gives it (Edge names
+  the picture `Edge Profile Picture.png`).
+
 ## 0.3.0 (2026-12-05)
 
 - **Renew from your phone** (Varlatch ADR-0074), with a Varlatch CLI that

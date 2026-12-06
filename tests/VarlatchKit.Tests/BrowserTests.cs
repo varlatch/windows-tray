@@ -357,6 +357,13 @@ public class AvatarFileTests
     }
 
     [Fact]
+    public void LoadsEdgesPicture()
+    {
+        var path = Avatars.Write(Avatars.Png, name: "Edge Profile Picture.png", profile: "Profile 8");
+        Assert.Equal(Avatars.Png, AvatarFile.Load(path));
+    }
+
+    [Fact]
     public void RefusesEverythingElse()
     {
         Assert.Null(AvatarFile.Load(Avatars.Write(Avatars.Png, name: "Other.png")));
