@@ -772,6 +772,15 @@ public sealed class RemoteRenewalController : ObservableObject
         return (candidate, false);
     }
 
+    private void ReconcileResumesForKeys(IEnumerable<string> serverKeys)
+    {
+        if (!Capabilities.Renew || servers is not { } shown) return;
+        var filter = serverKeys.ToHashSet(StringComparer.Ordinal);
+        if (filter.Count == 0) return;
+        var now = clock();
+        ReconcileResumes(shown, now, lastReadStarted ?? now, onlyServerKeys: filter);
+    }
+
     /// <summary>
     /// Level-triggered resume reconciliation: eligible whenever <c>pending</c>
     /// is set, not expired, not already closed by a terminal result for that
@@ -779,7 +788,8 @@ public sealed class RemoteRenewalController : ObservableObject
     /// Does not require a prior 69/75 result.
     /// </summary>
     private void ReconcileResumes(IReadOnlyList<ServerStatus> shown, DateTimeOffset now, DateTimeOffset readAt,
-                                  string? preExpiryTriggerServer = null, string? preExpiryRequestId = null)
+                                  string? preExpiryTriggerServer = null, string? preExpiryRequestId = null,
+                                  HashSet<string>? onlyServerKeys = null)
     {
         List<(string Address, ServerSlot Slot, ResumeState State, DateTimeOffset? ExpiresAt, CancellationTokenSource Cts, CliInvocation Invocation)> toStart = [];
         lock (gate)
@@ -788,6 +798,7 @@ public sealed class RemoteRenewalController : ObservableObject
             foreach (var server in shown)
             {
                 var address = server.Server;
+                if (onlyServerKeys is not null && !onlyServerKeys.Contains(Key(address))) continue;
                 var state = server.RemoteRenewal;
                 var slot = SlotForLocked(address);
                 if (slot.UserActions > 0 || slot.ActiveWait is not null || slot.ResumingAddress is not null || slot.Gate.CurrentCount == 0)
@@ -873,6 +884,17 @@ public sealed class RemoteRenewalController : ObservableObject
                     continue;
                 }
                 if (rs.FinalPreExpiryMade) continue;
+                if (!stopping && pending.ExpiresAt is { } expArm && expArm > now)
+                {
+                    var delay = (expArm - PreExpiryLead) - now;
+                    if (delay > TimeSpan.Zero && !preExpiryTimers.ContainsKey(address))
+                    {
+                        var capturedAddress = address;
+                        var capturedId = requestId;
+                        var timer = scheduleOneShot(delay, () => OnPreExpiryTimer(capturedAddress, capturedId));
+                        preExpiryTimers[address] = (requestId, expArm, timer);
+                    }
+                }
                 var fromPreExpiry = preExpiryTriggerServer == address
                                     && string.Equals(preExpiryRequestId, requestId, StringComparison.Ordinal)
                                     && pending.ExpiresAt is { } expTrig
@@ -974,21 +996,86 @@ public sealed class RemoteRenewalController : ObservableObject
     /// </summary>
     public async Task<IDisposable> AcquireServerAsync(string server)
     {
+        var key = Key(server);
         ServerSlot slot;
         List<CancellationTokenSource> toCancel;
         lock (gate)
         {
-            slot = SlotForLocked(server);
+            slot = SlotForLocked(key);
             slot.UserActions++;
             toCancel = DrainInterruptiblesLocked(slot);
         }
         CancelAll(toCancel);
         Announce(nameof(Running));
         await slot.Gate.WaitAsync();
-        return new ServerLease(this, slot);
+        return new ServerLease(this, key, slot);
     }
 
-    private sealed class ServerLease(RemoteRenewalController owner, ServerSlot slot) : IDisposable
+    /// <summary>
+    /// Acquires exclusive ownership of every known server's serializer (plus
+    /// <paramref name="additionalServers"/>) in sorted address order, cancelling
+    /// any running background work first. Used by multi-server CLI actions such
+    /// as <c>status --probe</c>.
+    /// </summary>
+    public async Task<IDisposable> AcquireAllServersAsync(IEnumerable<string>? additionalServers = null)
+    {
+        List<(string Key, ServerSlot Slot)> ordered = [];
+        List<CancellationTokenSource> toCancel = [];
+        lock (gate)
+        {
+            var allKeys = new SortedSet<string>(slots.Keys, StringComparer.Ordinal);
+            if (servers is not null)
+            {
+                foreach (var s in servers) allKeys.Add(Key(s.Server));
+            }
+            if (additionalServers is not null)
+            {
+                foreach (var s in additionalServers)
+                {
+                    if (!string.IsNullOrWhiteSpace(s)) allKeys.Add(Key(s));
+                }
+            }
+            foreach (var key in allKeys)
+            {
+                var slot = SlotForLocked(key);
+                slot.UserActions++;
+                toCancel.AddRange(DrainInterruptiblesLocked(slot));
+                ordered.Add((key, slot));
+            }
+        }
+        if (ordered.Count == 0) return NoOpDisposable.Instance;
+        CancelAll(toCancel);
+        Announce(nameof(Running));
+        var acquired = new List<(string Key, ServerSlot Slot)>(ordered.Count);
+        try
+        {
+            foreach (var entry in ordered)
+            {
+                await entry.Slot.Gate.WaitAsync();
+                acquired.Add(entry);
+            }
+        }
+        catch
+        {
+            lock (gate)
+            {
+                foreach (var entry in ordered) entry.Slot.UserActions--;
+            }
+            for (var i = acquired.Count - 1; i >= 0; i--)
+                acquired[i].Slot.Gate.Release();
+            Announce(nameof(Running));
+            throw;
+        }
+        return new MultiServerLease(this, acquired);
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+        public void Dispose() { }
+    }
+
+    private sealed class ServerLease(RemoteRenewalController owner, string key, ServerSlot slot) : IDisposable
     {
         private int disposed;
 
@@ -998,6 +1085,25 @@ public sealed class RemoteRenewalController : ObservableObject
             lock (owner.gate) slot.UserActions--;
             slot.Gate.Release();
             owner.Announce(nameof(Running));
+            owner.ReconcileResumesForKeys([key]);
+        }
+    }
+
+    private sealed class MultiServerLease(RemoteRenewalController owner, List<(string Key, ServerSlot Slot)> acquired) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            lock (owner.gate)
+            {
+                foreach (var entry in acquired) entry.Slot.UserActions--;
+            }
+            for (var i = acquired.Count - 1; i >= 0; i--)
+                acquired[i].Slot.Gate.Release();
+            owner.Announce(nameof(Running));
+            owner.ReconcileResumesForKeys(acquired.Select(e => e.Key));
         }
     }
 
@@ -1007,7 +1113,18 @@ public sealed class RemoteRenewalController : ObservableObject
     /// </summary>
     public async Task StopResumeAsync(string server)
     {
-        using var _ = await AcquireServerAsync(server);
+        ServerSlot slot;
+        List<CancellationTokenSource> toCancel;
+        lock (gate)
+        {
+            slot = SlotForLocked(server);
+            slot.UserActions++;
+            toCancel = DrainInterruptiblesLocked(slot);
+        }
+        CancelAll(toCancel);
+        await slot.Gate.WaitAsync();
+        lock (gate) slot.UserActions--;
+        slot.Gate.Release();
     }
 
     /// <summary>Whether the app asks for this session on its own now.</summary>
@@ -1153,7 +1270,11 @@ public sealed class RemoteRenewalController : ObservableObject
         if (wait is null)
         {
             cts.Dispose();
-            if (acquired) slot.Gate.Release();
+            if (acquired)
+            {
+                slot.Gate.Release();
+                ReconcileResumesForKeys([Key(address)]);
+            }
             return;
         }
         Announce(nameof(Running));
@@ -1164,6 +1285,7 @@ public sealed class RemoteRenewalController : ObservableObject
     {
         RenewalResult? parsed = null;
         var shouldNotify = false;
+        IDisposable? timerToDispose = null;
         try
         {
             var process = invocation.Process(["session", "renew", "--remote", "--server", address, "--wait", "--json"]);
@@ -1184,6 +1306,12 @@ public sealed class RemoteRenewalController : ObservableObject
                     {
                         parsed = RenewalResult.From(address, result);
                         RecordLocked(address, wait.CredentialId, parsed, finishedAt, seen);
+                        if (!IsPendingResult(parsed))
+                        {
+                            resumeStates.Remove(address);
+                            if (preExpiryTimers.Remove(address, out var oldTimer))
+                                timerToDispose = oldTimer.Timer;
+                        }
                     }
                 }
             }
@@ -1197,6 +1325,7 @@ public sealed class RemoteRenewalController : ObservableObject
             }
             cts.Dispose();
             slot.Gate.Release();
+            timerToDispose?.Dispose();
         }
         if (parsed is not null)
         {
@@ -1204,6 +1333,7 @@ public sealed class RemoteRenewalController : ObservableObject
             Finished?.Invoke(parsed, wait.Automatic);
         }
         Announce(nameof(Running));
+        if (parsed is not null && IsPendingResult(parsed)) ReconcileResumesForKeys([Key(address)]);
         if (shouldNotify) NeedsRefresh?.Invoke();
     }
 
@@ -1316,14 +1446,22 @@ public sealed class RemoteRenewalController : ObservableObject
         }
         finally
         {
+            IDisposable? timerToDispose = null;
             lock (gate)
             {
                 cancelling.Remove(server);
                 slot.UserActions--;
                 if (outcome is not null)
                     RecordLocked(server, waitCred ?? CredentialOf(server), outcome, clock(), waitPending ?? pending);
+                if (outcome is not null && !IsPendingResult(outcome))
+                {
+                    resumeStates.Remove(server);
+                    if (preExpiryTimers.Remove(server, out var oldTimer))
+                        timerToDispose = oldTimer.Timer;
+                }
             }
             slot.Gate.Release();
+            timerToDispose?.Dispose();
         }
         if (outcome is not null)
         {
@@ -1331,6 +1469,7 @@ public sealed class RemoteRenewalController : ObservableObject
             Finished?.Invoke(outcome, false);
         }
         Announce(nameof(Running));
+        if (outcome is null || IsPendingResult(outcome)) ReconcileResumesForKeys([Key(server)]);
         NeedsRefresh?.Invoke();
     }
 
@@ -1382,17 +1521,29 @@ public sealed class RemoteRenewalController : ObservableObject
         }
         finally
         {
+            IDisposable? timerToDispose = null;
             lock (gate)
             {
                 toggling.Remove(server);
                 confirming.Remove(server);
                 enrollWaits.Remove(server);
                 slot.UserActions--;
-                if (message is not null) toggleMessages[server] = (credentialId, message);
+                if (message is not null)
+                {
+                    toggleMessages[server] = (credentialId, message);
+                }
+                else if (!on)
+                {
+                    resumeStates.Remove(server);
+                    if (preExpiryTimers.Remove(server, out var oldTimer))
+                        timerToDispose = oldTimer.Timer;
+                }
             }
             slot.Gate.Release();
+            timerToDispose?.Dispose();
         }
         Announce(nameof(Toggling));
+        if (on || message is not null) ReconcileResumesForKeys([Key(server)]);
         NeedsRefresh?.Invoke();
     }
 
@@ -1487,7 +1638,7 @@ public sealed class RemoteRenewalController : ObservableObject
     public async Task CleanUpAsync()
     {
         if (!Capabilities.Cleanup) return;
-        List<ServerSlot> orderedSlots = [];
+        List<(string Key, ServerSlot Slot)> orderedSlots = [];
         List<CancellationTokenSource> toCancel = [];
         lock (gate)
         {
@@ -1505,19 +1656,19 @@ public sealed class RemoteRenewalController : ObservableObject
                 var slot = SlotForLocked(key);
                 slot.UserActions++;
                 toCancel.AddRange(DrainInterruptiblesLocked(slot));
-                orderedSlots.Add(slot);
+                orderedSlots.Add((key, slot));
             }
         }
         CancelAll(toCancel);
         Announce(nameof(CleaningUp));
-        var acquired = new List<ServerSlot>(orderedSlots.Count);
+        var acquired = new List<(string Key, ServerSlot Slot)>(orderedSlots.Count);
         string? message = null;
         try
         {
-            foreach (var slot in orderedSlots)
+            foreach (var entry in orderedSlots)
             {
-                await slot.Gate.WaitAsync();
-                acquired.Add(slot);
+                await entry.Slot.Gate.WaitAsync();
+                acquired.Add(entry);
             }
             if (cli() is not { } invocation)
             {
@@ -1545,14 +1696,15 @@ public sealed class RemoteRenewalController : ObservableObject
         {
             lock (gate)
             {
-                foreach (var slot in orderedSlots) slot.UserActions--;
+                foreach (var entry in orderedSlots) entry.Slot.UserActions--;
                 cleanupMessage = message;
                 cleaningUp = false;
             }
             for (var i = acquired.Count - 1; i >= 0; i--)
-                acquired[i].Gate.Release();
+                acquired[i].Slot.Gate.Release();
         }
         Announce(nameof(CleaningUp));
+        ReconcileResumesForKeys(acquired.Select(e => e.Key));
         NeedsRefresh?.Invoke();
     }
 

@@ -132,6 +132,7 @@ public sealed class SignInController : ObservableObject
     public const string NoBrowserVariable = "VARLATCH_NO_BROWSER";
 
     private readonly Func<CliInvocation?> cli;
+    private readonly Func<string, Task<IDisposable>>? acquireServer;
     private readonly SynchronizationContext? context;
     private readonly object controlGate = new();
     private SignInState state = new SignInState.Idle();
@@ -140,10 +141,17 @@ public sealed class SignInController : ObservableObject
     private bool cancelled;
     private bool quiet;
     private TaskCompletionSource idle = Completed();
+    private long nextOwnerId;
+    private long currentOwnerId;
+    private long cancelGeneration;
+    private IDisposable? serverLease;
+    private string? serverLeaseAddress;
+    private long serverLeaseOwnerId;
 
-    public SignInController(Func<CliInvocation?> cli)
+    public SignInController(Func<CliInvocation?> cli, Func<string, Task<IDisposable>>? acquireServer = null)
     {
         this.cli = cli;
+        this.acquireServer = acquireServer;
         context = SynchronizationContext.Current;
     }
 
@@ -175,7 +183,54 @@ public sealed class SignInController : ObservableObject
             Outcome?.Invoke(new SignInOutcome.Failed(server, "the varlatch CLI was not found.", Browser: false));
             return null;
         }
-        Begin(new SignInState.Browser(server, null));
+        var ownerId = Interlocked.Increment(ref nextOwnerId);
+        Begin(new SignInState.Browser(server, null), ownerId);
+        if (acquireServer is null)
+        {
+            StartBrowserProcess(server, ttlArguments, invocation, ownerId);
+            return null;
+        }
+        _ = AcquireAndRunBrowserAsync(server, ttlArguments, invocation, ownerId);
+        return null;
+    }
+
+    private async Task AcquireAndRunBrowserAsync(string server, IReadOnlyList<string>? ttlArguments, CliInvocation invocation, long ownerId)
+    {
+        IDisposable acquired;
+        try
+        {
+            acquired = await acquireServer!(server);
+        }
+        catch (Exception e)
+        {
+            Post(() => Finish(new SignInOutcome.Failed(server, e.Message, Browser: true), ownerId));
+            return;
+        }
+        var cancelledBeforeStart = false;
+        lock (controlGate)
+        {
+            if (cancelled || currentOwnerId != ownerId)
+            {
+                cancelledBeforeStart = true;
+            }
+            else
+            {
+                serverLease = acquired;
+                serverLeaseAddress = server;
+                serverLeaseOwnerId = ownerId;
+            }
+        }
+        if (cancelledBeforeStart)
+        {
+            acquired.Dispose();
+            Post(() => Finish(new SignInOutcome.Cancelled(server), ownerId));
+            return;
+        }
+        StartBrowserProcess(server, ttlArguments, invocation, ownerId);
+    }
+
+    private void StartBrowserProcess(string server, IReadOnlyList<string>? ttlArguments, CliInvocation invocation, long ownerId)
+    {
         // The link as the CLI printed it, from the thread that reads its output.
         string? printed = null;
         var gate = new object();
@@ -194,13 +249,17 @@ public sealed class SignInController : ObservableObject
         bool cancelledBeforeStart;
         lock (controlGate)
         {
-            process = started;
-            cancelledBeforeStart = cancelled;
+            cancelledBeforeStart = cancelled || currentOwnerId != ownerId;
+            if (!cancelledBeforeStart) process = started;
+        }
+        if (cancelledBeforeStart)
+        {
+            Post(() => Finish(new SignInOutcome.Cancelled(server), ownerId));
+            return;
         }
         started.Start();
-        if (cancelledBeforeStart || IsCancelled()) started.Terminate();
+        if (IsCancelled()) started.Terminate();
         _ = Complete();
-        return null;
 
         async Task Complete()
         {
@@ -216,7 +275,7 @@ public sealed class SignInController : ObservableObject
                 if (result.Succeeded) outcome = new SignInOutcome.SignedIn(server, Warning(result));
                 else if (result.Signaled && !result.TimedOut) outcome = new SignInOutcome.Cancelled(server);
                 else outcome = new SignInOutcome.Failed(server, result.LastErrorLines(), Browser: true);
-                Finish(outcome);
+                Finish(outcome, ownerId);
             });
         }
     }
@@ -239,73 +298,130 @@ public sealed class SignInController : ObservableObject
     public async Task SignInFromAnotherDeviceAsync(string server, IReadOnlyList<string>? ttlArguments = null)
     {
         if (State is SignInState.Device) return;
-        if (State is SignInState.Browser)
+        var ownerId = Interlocked.Increment(ref nextOwnerId);
+        var hasLease = false;
+        try
         {
-            Cancel(quietly: true);
-            await WaitUntilIdleAsync();
-        }
-        if (!IsIdle) return;
-        if (cli() is not { } invocation)
-        {
-            Outcome?.Invoke(new SignInOutcome.Failed(server, "the varlatch CLI was not found.", Browser: false));
-            return;
-        }
-        Begin(new SignInState.Device(server, null));
+            if (State is SignInState.Browser)
+            {
+                long startCancelGen;
+                lock (controlGate)
+                {
+                    startCancelGen = cancelGeneration;
+                    if (serverLease is not null && SameServer(serverLeaseAddress, server))
+                    {
+                        // Explicit ownership transfer: browser's Finish will not release this lease.
+                        serverLeaseOwnerId = ownerId;
+                        hasLease = true;
+                    }
+                }
+                CancelInternal(quietly: true, userInitiated: false);
+                await WaitUntilIdleAsync();
+                bool abortedDuringHandoff;
+                lock (controlGate) abortedDuringHandoff = cancelGeneration != startCancelGen;
+                if (abortedDuringHandoff) return;
+            }
+            if (!IsIdle) return;
+            if (cli() is not { } invocation)
+            {
+                Outcome?.Invoke(new SignInOutcome.Failed(server, "the varlatch CLI was not found.", Browser: false));
+                return;
+            }
+            Begin(new SignInState.Device(server, null), ownerId);
 
-        var start = invocation.Process(["login", "--server", server, "--start", "--json", .. ttlArguments ?? []]);
-        if (!AttachAndStart(start, StartTimeout))
-        {
-            Finish(new SignInOutcome.Cancelled(server));
-            return;
-        }
-        var started = await start.WaitAsync();
-        if (IsCancelled())
-        {
-            Finish(new SignInOutcome.Cancelled(server));
-            return;
-        }
-        if (!started.Succeeded)
-        {
-            Finish(new SignInOutcome.Failed(server, started.LastErrorLines(), Browser: false));
-            return;
-        }
-        if (DeviceCode.Parse(started.Stdout.Trim()) is not { } code)
-        {
-            Finish(new SignInOutcome.Failed(server, "the CLI gave no address and code.", Browser: false));
-            return;
-        }
-        State = new SignInState.Device(server, code);
+            if (!hasLease && acquireServer is not null)
+            {
+                IDisposable acquired;
+                try
+                {
+                    acquired = await acquireServer(server);
+                }
+                catch (Exception e)
+                {
+                    Finish(new SignInOutcome.Failed(server, e.Message, Browser: false), ownerId);
+                    return;
+                }
+                var cancelledBeforeStart = false;
+                lock (controlGate)
+                {
+                    if (cancelled || currentOwnerId != ownerId)
+                    {
+                        cancelledBeforeStart = true;
+                    }
+                    else
+                    {
+                        serverLease = acquired;
+                        serverLeaseAddress = server;
+                        serverLeaseOwnerId = ownerId;
+                    }
+                }
+                if (cancelledBeforeStart)
+                {
+                    acquired.Dispose();
+                    Finish(new SignInOutcome.Cancelled(server), ownerId);
+                    return;
+                }
+            }
 
-        // `--wait` gives up at its timeout with 75 while the code still waits;
-        // ask again until it is approved, denied, or expired.
-        while (true)
+            var start = invocation.Process(["login", "--server", server, "--start", "--json", .. ttlArguments ?? []]);
+            if (!AttachAndStart(start, StartTimeout))
+            {
+                Finish(new SignInOutcome.Cancelled(server), ownerId);
+                return;
+            }
+            var started = await start.WaitAsync();
+            if (IsCancelled())
+            {
+                Finish(new SignInOutcome.Cancelled(server), ownerId);
+                return;
+            }
+            if (!started.Succeeded)
+            {
+                Finish(new SignInOutcome.Failed(server, started.LastErrorLines(), Browser: false), ownerId);
+                return;
+            }
+            if (DeviceCode.Parse(started.Stdout.Trim()) is not { } code)
+            {
+                Finish(new SignInOutcome.Failed(server, "the CLI gave no address and code.", Browser: false), ownerId);
+                return;
+            }
+            State = new SignInState.Device(server, code);
+
+            // `--wait` gives up at its timeout with 75 while the code still waits;
+            // ask again until it is approved, denied, or expired.
+            while (true)
+            {
+                var wait = invocation.Process(["login", "--server", server, "--wait",
+                                               "--timeout", WaitSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]);
+                if (!AttachAndStart(wait, timeout: null))
+                {
+                    Finish(new SignInOutcome.Cancelled(server), ownerId);
+                    return;
+                }
+                var result = await wait.WaitAsync();
+                if (IsCancelled() || (result.Signaled && !result.TimedOut))
+                {
+                    Finish(new SignInOutcome.Cancelled(server), ownerId);
+                    return;
+                }
+                if (result.ExitCode == PendingExit && result.LaunchError is null) continue;
+                if (result.Succeeded)
+                {
+                    Finish(new SignInOutcome.SignedIn(server, Warning(result)), ownerId);
+                    return;
+                }
+                Finish(WaitState(result.Stdout) switch
+                {
+                    "denied" => new SignInOutcome.Denied(server),
+                    "expired" => new SignInOutcome.CodeExpired(server),
+                    _ => new SignInOutcome.Failed(server, result.LastErrorLines(), Browser: false),
+                }, ownerId);
+                return;
+            }
+        }
+        finally
         {
-            var wait = invocation.Process(["login", "--server", server, "--wait",
-                                           "--timeout", WaitSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]);
-            if (!AttachAndStart(wait, timeout: null))
-            {
-                Finish(new SignInOutcome.Cancelled(server));
-                return;
-            }
-            var result = await wait.WaitAsync();
-            if (IsCancelled() || (result.Signaled && !result.TimedOut))
-            {
-                Finish(new SignInOutcome.Cancelled(server));
-                return;
-            }
-            if (result.ExitCode == PendingExit && result.LaunchError is null) continue;
-            if (result.Succeeded)
-            {
-                Finish(new SignInOutcome.SignedIn(server, Warning(result)));
-                return;
-            }
-            Finish(WaitState(result.Stdout) switch
-            {
-                "denied" => new SignInOutcome.Denied(server),
-                "expired" => new SignInOutcome.CodeExpired(server),
-                _ => new SignInOutcome.Failed(server, result.LastErrorLines(), Browser: false),
-            });
-            return;
+            ReleaseLeaseIfOwned(ownerId);
         }
     }
 
@@ -335,17 +451,40 @@ public sealed class SignInController : ObservableObject
     // Both
 
     /// <summary>Stops the sign-in under way. <paramref name="quietly"/>: another sign-in takes over, so no "cancelled" outcome.</summary>
-    public void Cancel(bool quietly = false)
+    public void Cancel(bool quietly = false) => CancelInternal(quietly, userInitiated: true);
+
+    private void CancelInternal(bool quietly, bool userInitiated)
     {
         CliProcess? target;
         lock (controlGate)
         {
+            if (userInitiated) cancelGeneration++;
             if (!running) return;
             cancelled = true;
             quiet = quietly;
             target = process;
         }
         target?.Terminate();
+    }
+
+    private static bool SameServer(string? a, string? b) =>
+        a is not null && b is not null
+        && string.Equals(a.TrimEnd('/'), b.TrimEnd('/'), StringComparison.Ordinal);
+
+    private void ReleaseLeaseIfOwned(long ownerId)
+    {
+        IDisposable? toDispose = null;
+        lock (controlGate)
+        {
+            if (serverLease is not null && serverLeaseOwnerId == ownerId)
+            {
+                toDispose = serverLease;
+                serverLease = null;
+                serverLeaseAddress = null;
+                serverLeaseOwnerId = 0;
+            }
+        }
+        toDispose?.Dispose();
     }
 
     private bool IsCancelled()
@@ -368,19 +507,20 @@ public sealed class SignInController : ObservableObject
     /// <summary>Completes once no sign-in is under way.</summary>
     public Task WaitUntilIdleAsync() => idle.Task;
 
-    private void Begin(SignInState next)
+    private void Begin(SignInState next, long ownerId)
     {
         lock (controlGate)
         {
             running = true;
             cancelled = false;
             quiet = false;
+            currentOwnerId = ownerId;
             idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         State = next;
     }
 
-    private void Finish(SignInOutcome outcome)
+    private void Finish(SignInOutcome outcome, long ownerId)
     {
         bool suppress;
         TaskCompletionSource done;
@@ -392,6 +532,7 @@ public sealed class SignInController : ObservableObject
             done = idle;
         }
         State = new SignInState.Idle();
+        ReleaseLeaseIfOwned(ownerId);
         if (!suppress) Outcome?.Invoke(outcome);
         Finished?.Invoke();
         done.TrySetResult();

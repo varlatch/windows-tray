@@ -53,6 +53,7 @@ public sealed class SessionStore : ObservableObject
     private readonly SystemContext system;
     private readonly string? memoryPath;
     private readonly Func<DateTimeOffset> clock;
+    private readonly Func<IReadOnlyList<string>, Task<IDisposable>>? acquireAllServers;
     private readonly ExpiryTracker tracker = new();
     private readonly object gate = new();
     private SynchronizationContext? context;
@@ -79,11 +80,13 @@ public sealed class SessionStore : ObservableObject
 
     /// <param name="stateDirectory">Where to keep the servers seen before; null keeps them in memory only.</param>
     public SessionStore(Preferences preferences, SystemContext system, string? stateDirectory = null,
-                        Func<DateTimeOffset>? clock = null)
+                        Func<DateTimeOffset>? clock = null,
+                        Func<IReadOnlyList<string>, Task<IDisposable>>? acquireAllServers = null)
     {
         this.preferences = preferences;
         this.system = system;
         this.clock = clock ?? (() => DateTimeOffset.Now);
+        this.acquireAllServers = acquireAllServers;
         memoryPath = stateDirectory is null ? null : Path.Combine(stateDirectory, "servers.json");
         memory = memoryPath is null ? new ServerMemory() : ServerMemory.Load(memoryPath);
     }
@@ -342,45 +345,56 @@ public sealed class SessionStore : ObservableObject
         if (ResolveCli() is not { } cli) return;
         Verifying = true;
         VerifyError = null;
-        var seq = Interlocked.Increment(ref nextReadSequence);
-        var started = clock();
-        var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
-        Verifying = false;
-        if (!result.Succeeded)
+        IDisposable? serverLease = null;
+        try
         {
-            var detail = result.LastErrorLines();
-            VerifyError = "Verify failed" + (detail.Length == 0 ? "." : ": " + detail);
-            return;
+            if (acquireAllServers is not null)
+                serverLease = await acquireAllServers(AllServers.Select(s => s.Server).ToList());
+            var seq = Interlocked.Increment(ref nextReadSequence);
+            var started = clock();
+            var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
+            Verifying = false;
+            if (!result.Succeeded)
+            {
+                var detail = result.LastErrorLines();
+                VerifyError = "Verify failed" + (detail.Length == 0 ? "." : ": " + detail);
+                return;
+            }
+            if (StatusDocument.Parse(result.Stdout) is not { } document)
+            {
+                VerifyError = "Verify failed: unreadable output from the CLI.";
+                return;
+            }
+            var verifiedAt = clock();
+            // Status-read sequencing never discards probe results: merge them into
+            // the (server, credential) map with their own timestamp first.
+            var merged = new Dictionary<ProbeKey, ProbeResult>(Probes);
+            foreach (var s in document.Servers)
+            {
+                if (s.Probe is not { } p) continue;
+                var key = new ProbeKey(s.Server, s.CredentialId);
+                if (!merged.TryGetValue(key, out var existing) || existing.VerifiedAt <= verifiedAt)
+                    merged[key] = new ProbeResult(p, s.CredentialId, verifiedAt);
+            }
+            if (TryClaimRead(seq, started))
+            {
+                // The probe may have filled in missing expiry details, so the
+                // document replaces the last read.
+                Probes = PruneProbes(merged, document.Servers, started);
+                Apply(document, started);
+            }
+            else
+            {
+                // A newer offline read already applied AllServers: keep any probe
+                // matching the current row (or newer than that read) and drop any
+                // probe for a credential that no longer matches.
+                Probes = PruneProbes(merged, AllServers, LastReadStarted);
+            }
         }
-        if (StatusDocument.Parse(result.Stdout) is not { } document)
+        finally
         {
-            VerifyError = "Verify failed: unreadable output from the CLI.";
-            return;
-        }
-        var verifiedAt = clock();
-        // Status-read sequencing never discards probe results: merge them into
-        // the (server, credential) map with their own timestamp first.
-        var merged = new Dictionary<ProbeKey, ProbeResult>(Probes);
-        foreach (var s in document.Servers)
-        {
-            if (s.Probe is not { } p) continue;
-            var key = new ProbeKey(s.Server, s.CredentialId);
-            if (!merged.TryGetValue(key, out var existing) || existing.VerifiedAt <= verifiedAt)
-                merged[key] = new ProbeResult(p, s.CredentialId, verifiedAt);
-        }
-        if (TryClaimRead(seq, started))
-        {
-            // The probe may have filled in missing expiry details, so the
-            // document replaces the last read.
-            Probes = PruneProbes(merged, document.Servers, started);
-            Apply(document, started);
-        }
-        else
-        {
-            // A newer offline read already applied AllServers: keep any probe
-            // matching the current row (or newer than that read) and drop any
-            // probe for a credential that no longer matches.
-            Probes = PruneProbes(merged, AllServers, LastReadStarted);
+            Verifying = false;
+            serverLease?.Dispose();
         }
     }
 
