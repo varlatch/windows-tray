@@ -120,10 +120,12 @@ internal sealed class Notifier
     public void PostRenewal(RenewalResult result, bool automatic)
     {
         if (result.Outcome is "cancelled" or "none" && !automatic) return;
+        // An automatic request that could not reach the server is tried again later, quietly.
+        if (automatic && result.Outcome == "unreachable") return;
         var host = Sessions.Host(result.Server);
         var text = RenewalText.Outcome(result.Outcome, result.Rule, result.Detail) ?? "";
         var title = result.Approved ? "Session renewed" : "Remote renewal";
-        var body = result.Approved ? $"Renewed {host} from another device." : $"{host}: {text}.";
+        var body = result.Approved ? $"Renewed {host} from another device." : text.Length == 0 ? host : $"{host}: {text}.";
         Show(title, body, Args(Action.Open, result.Server), [], sound: !result.Approved && !RenewalText.IsGood(result.Outcome),
              ServerTag(result.Server), "renewal");
         if (result.Approved) Withdraw(ServerTag(result.Server), ExpiryGroup);

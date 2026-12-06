@@ -38,9 +38,10 @@
 //   FAKE_ENABLE       how `remote-renewal enable` ends: confirm (default) |
 //                     expire | hang | token-entry | oidc-entry |
 //                     no-sign-in-method | chain-end-pending | blocked |
-//                     too-old | agent-run
+//                     too-old | agent-run | already-enrolled
 //   FAKE_DISABLE_RC   `remote-renewal disable`'s exit status (default 0)
 //   FAKE_CLEANUP_RC   `session cleanup`'s exit status (default 0)
+//   FAKE_CLEANUP_ANSWER  its chain end answer for https://vl.example.com
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -256,6 +257,8 @@ async function session() {
         return enrollment("refused", 79, { rule: "blocked" });
       case "too-old":
         return enrollment("refused", 79, { message: "The server refused to enroll this machine (the server does not support remote renewal: it is older than this CLI)." });
+      case "already-enrolled":
+        return enrollment("already-enrolled", 0, { message: "this machine is already enrolled for remote renewal on this server" });
       case "agent-run":
         err("varlatch session: not inside agent-safe run r1: a session's remote renewal is the person's, at this machine. Nothing was read or sent.");
         return 78;
@@ -285,7 +288,8 @@ async function session() {
   }
   if (args[1] === "cleanup") {
     const rc = Number(vars.FAKE_CLEANUP_RC || 0);
-    out(json({ servers: [] }));
+    const answer = vars.FAKE_CLEANUP_ANSWER;
+    out(json({ servers: answer ? [{ server: "https://vl.example.com", chainEnds: [{ answer, liveUntil: null }], renewal: null }] : [] }));
     if (rc !== 0) err("varlatch: the remote renewal chain could not be ended yet.");
     return rc;
   }

@@ -494,7 +494,7 @@ public class RemoteRenewalControllerTests
         fake.Set(new() { ["FAKE_CLEANUP_RC"] = "69" });
         await controller.CleanUpAsync();
         row = controller.Row(server, now);
-        Assert.Equal("Not finished: the server cannot be reached yet. The CLI tries again by itself.", row.CleanupMessage);
+        Assert.Equal("Not finished yet. The CLI tries again by itself.", row.CleanupMessage);
         Assert.True(row.CanCleanUp);
         // Nothing pending: nothing shown.
         Assert.False(controller.Row(Expiring(), now).ChainEndPending);
@@ -527,6 +527,109 @@ public class RemoteRenewalControllerTests
         Assert.Equal(2, fake.Calls.Count(c => c == "cli help session"));
         await controller.CheckCapabilityAsync(null);
         Assert.False(controller.Capabilities.Renew);
+    }
+
+    [Fact]
+    public async Task S1_AWaitThatEndedWithoutAnOutcomeOffersAskOnPhone()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable" });
+        var (controller, _) = await Controller();
+        controller.Evaluate([Expiring()]);
+        await Until(() => !controller.IsRunning(Url));
+        // The request stays in the CLI's journal, so status still has it.
+        var row = controller.Row(Expiring(State(pending: Pending)), now);
+        Assert.False(row.Waiting);
+        Assert.Equal("The server cannot be reached; the request is kept", row.OutcomeText);
+        Assert.True(row.ShowAskOnPhone);
+        Assert.True(row.AskOnPhoneEnabled);
+        Assert.True(row.CanCancel);
+        // Ask on phone resumes it.
+        fake.Set(new() { ["FAKE_RENEW"] = "approve" });
+        controller.AskOnPhone(Expiring(State(pending: Pending)));
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Equal(2, Renews.Count);
+    }
+
+    [Fact]
+    public async Task S2_OffThenOnSaysWhyItStaysOff()
+    {
+        var (controller, _) = await Controller();
+        var server = Expiring();
+        controller.Evaluate([server]);
+        await Until(() => !controller.IsRunning(Url));
+        await controller.SetEnrolledAsync(Url, false);
+        // disable keeps the key: enable answers already-enrolled.
+        fake.Set(new() { ["FAKE_ENABLE"] = "already-enrolled" });
+        await controller.SetEnrolledAsync(Url, true);
+        var row = controller.Row(server, now);
+        Assert.False(row.ToggleOn);
+        Assert.Equal("Remote renewal was turned off for this session. Sign in again, then turn it on.", row.ToggleMessage);
+        Assert.False(controller.ShouldAsk(Expiring(), now + RemoteRenewalController.RetryDelay));
+    }
+
+    [Fact]
+    public void S3_AnEmptyOutcomeFallsBackOnTheExitStatus()
+    {
+        var result = RenewalResult.From(Url, new CliResult(75, """
+            {"version":1,"server":"https://vl.example.com","outcome":"","requestId":null,"url":null,"expiresAt":null,
+             "credentialExpiresAt":null,"rule":null,"retryAfter":null,
+             "message":"Another varlatch process is handling the renewal request for https://vl.example.com; run the command again."}
+            """));
+        Assert.Equal("pending", result.Outcome);
+        Assert.Equal("Still waiting for approval", RenewalText.Outcome(result.Outcome, result.Rule, result.Detail));
+    }
+
+    [Fact]
+    public async Task TheLaterRetryAfterWins()
+    {
+        var soon = DateTimeOffset.UtcNow.AddMinutes(5);
+        var later = DateTimeOffset.UtcNow.AddHours(3);
+        fake.Set(new() { ["FAKE_RENEW"] = "refuse", ["FAKE_RETRY_AFTER"] = soon.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") });
+        var (controller, _) = await Controller();
+        controller.AskOnPhone(Expiring(State(lastOutcome: "denied")));
+        await Until(() => !controller.IsRunning(Url));
+        var status = Expiring(State(lastOutcome: "refused", retryAfter: later.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")));
+        Assert.False(controller.Row(status, soon.AddMinutes(1)).AskOnPhoneEnabled);
+        Assert.True(controller.Row(status, later.AddMinutes(1)).AskOnPhoneEnabled);
+    }
+
+    [Fact]
+    public async Task AManualRunThatRecordedNothingAlsoHoldsTheAutomaticOne()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable" });
+        var (controller, _) = await Controller();
+        controller.AskOnPhone(Expiring(State(lastOutcome: "denied")));
+        await Until(() => !controller.IsRunning(Url));
+        Assert.False(controller.ShouldAsk(Expiring(), now));
+        Assert.True(controller.ShouldAsk(Expiring(), now + RemoteRenewalController.RetryDelay));
+    }
+
+    [Theory]
+    [InlineData("not-tip", "This machine's renewals have a newer session this computer does not hold. End it from the dashboard (Account, Sessions).")]
+    [InlineData("too-old", "The server is too old for remote renewal. The earlier sessions stay live until they expire or are ended from the dashboard.")]
+    [InlineData("not-ended", "Not finished yet. The CLI tries again by itself.")]
+    public async Task CleanUpAnswers(string answer, string message)
+    {
+        fake.Set(new() { ["FAKE_CLEANUP_RC"] = "69", ["FAKE_CLEANUP_ANSWER"] = answer });
+        var (controller, _) = await Controller();
+        var server = Servers(FakeCli.Server(Url, remoteRenewal: State(enrolled: false, chainEndPending: true)))[0];
+        await controller.CleanUpAsync();
+        Assert.Equal(message, controller.Row(server, now).CleanupMessage);
+    }
+
+    [Fact]
+    public async Task QuittingAsksForNoRefresh()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "hang" });
+        var (controller, _) = await Controller();
+        var refreshes = 0;
+        controller.NeedsRefresh += () => Interlocked.Increment(ref refreshes);
+        controller.Evaluate([Expiring()]);
+        await Until(() => Renews.Count == 1);
+        controller.StopAll();
+        await Until(() => !controller.IsRunning(Url));
+        await Task.Delay(100);
+        Assert.Equal(0, refreshes);
     }
 
     [Fact]

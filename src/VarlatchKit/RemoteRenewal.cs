@@ -109,7 +109,9 @@ public sealed record RenewalResult(string Server, string Outcome, int ExitCode, 
             var root = json.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                outcome = RemoteRenewalState.Text(root, "outcome");
+                // An empty outcome (another process handles the request) says
+                // nothing: the exit status does.
+                outcome = RemoteRenewalState.Text(root, "outcome") is { Length: > 0 } named ? named : null;
                 url = RemoteRenewalState.Text(root, "url");
                 rule = RemoteRenewalState.Text(root, "rule");
                 message = RemoteRenewalState.Text(root, "message");
@@ -358,6 +360,10 @@ public sealed class RemoteRenewalController : ObservableObject
     private readonly Dictionary<string, string?> turnedOff = [];
     private bool cleaningUp;
     private string? cleanupMessage;
+    /// <summary>Per server, from <c>session cleanup --json</c>'s answers.</summary>
+    private readonly Dictionary<string, string> cleanupMessages = [];
+    /// <summary>The app is quitting: no outcomes, no refreshes.</summary>
+    private bool stopping;
 
     public RemoteRenewalController(Func<CliInvocation?> cli, Func<DateTimeOffset>? clock = null)
     {
@@ -502,7 +508,10 @@ public sealed class RemoteRenewalController : ObservableObject
             {
                 stopped = run.Stopped;
                 if (running.TryGetValue(address, out var current) && ReferenceEquals(current, run)) running.Remove(address);
-                if (automatic) autoTried[address] = (run.CredentialId, clock());
+                // Any run, the person's too: when it recorded nothing, the
+                // automatic one waits RetryDelay after it.
+                autoTried[address] = (run.CredentialId, clock());
+                if (stopping) return;
             }
             if (!stopped) Record(address, run.CredentialId, RenewalResult.From(address, result), automatic);
             Announce(nameof(Running));
@@ -536,8 +545,15 @@ public sealed class RemoteRenewalController : ObservableObject
             return results.TryGetValue(server.Server, out var r) && r.CredentialId == server.CredentialId ? r.Result : null;
     }
 
-    private DateTimeOffset? RetryAfter(ServerStatus server) =>
-        LastResult(server)?.RetryAfter ?? server.RemoteRenewal.RetryAfter;
+    /// <summary>The later of the last run's and the CLI's journal's.</summary>
+    private DateTimeOffset? RetryAfter(ServerStatus server)
+    {
+        var run = LastResult(server)?.RetryAfter;
+        var recorded = server.RemoteRenewal.RetryAfter;
+        if (run is null) return recorded;
+        if (recorded is null) return run;
+        return run > recorded ? run : recorded;
+    }
 
     // Cancel
 
@@ -596,6 +612,8 @@ public sealed class RemoteRenewalController : ObservableObject
         }
         Announce(nameof(Toggling));
         var credentialId = CredentialOf(server);
+        bool wasOff;
+        lock (gate) wasOff = turnedOff.TryGetValue(server, out var off) && off == credentialId;
         string? message = null;
         if (cli() is not { } invocation)
         {
@@ -608,7 +626,7 @@ public sealed class RemoteRenewalController : ObservableObject
         }
         else
         {
-            message = await Enable(invocation, server);
+            message = await Enable(invocation, server, wasOff);
         }
         lock (gate)
         {
@@ -623,11 +641,19 @@ public sealed class RemoteRenewalController : ObservableObject
         NeedsRefresh?.Invoke();
     }
 
+    /// <summary>
+    /// After <c>disable</c> the machine keeps its key, so <c>enable</c>
+    /// answers <c>already-enrolled</c> while the server keeps the chain off.
+    /// </summary>
+    public const string TurnedOffForThisSession = "Remote renewal was turned off for this session. Sign in again, then turn it on.";
+
     /// <summary>Turns it on; null when on, else why not.</summary>
-    private async Task<string?> Enable(CliInvocation invocation, string server)
+    /// <param name="wasOff">Turned off here for this session.</param>
+    private async Task<string?> Enable(CliInvocation invocation, string server, bool wasOff)
     {
         var first = await invocation.RunAsync(["session", "remote-renewal", "enable", "--server", server, "--no-wait", "--json"], CommandTimeout);
         var started = Enrollment.From(first);
+        if (started.Status == "already-enrolled" && wasOff) return TurnedOffForThisSession;
         if (started.Status is "confirmed" or "already-enrolled") return null;
         if (started.Status != "pending") return started.Failure(first);
         var wait = invocation.Process(["session", "remote-renewal", "enable", "--server", server, "--json"]);
@@ -712,6 +738,7 @@ public sealed class RemoteRenewalController : ObservableObject
         if (!Capabilities.Cleanup || cleaningUp) return;
         cleaningUp = true;
         cleanupMessage = null;
+        lock (gate) cleanupMessages.Clear();
         Announce(nameof(CleaningUp));
         string? message = null;
         if (cli() is not { } invocation)
@@ -723,9 +750,16 @@ public sealed class RemoteRenewalController : ObservableObject
             var result = await invocation.RunAsync(["session", "cleanup", "--json"], CommandTimeout);
             if (!result.Succeeded)
             {
-                message = result.ExitCode == RenewalExit.Unreachable && result.LaunchError is null && !result.TimedOut
-                    ? "Not finished: the server cannot be reached yet. The CLI tries again by itself."
+                var left = result.LaunchError is null && !result.TimedOut && result.ExitCode == RenewalExit.Unreachable;
+                message = left
+                    ? CleanupAnswer(null)
                     : "Clean up failed" + (result.LastErrorLines(1) is { Length: > 0 } d ? ": " + d : ".");
+                if (left)
+                {
+                    var answers = CleanupAnswers(result.Stdout);
+                    lock (gate)
+                        foreach (var (address, answer) in answers) cleanupMessages[address] = CleanupAnswer(answer);
+                }
             }
         }
         cleanupMessage = message;
@@ -736,6 +770,44 @@ public sealed class RemoteRenewalController : ObservableObject
 
     public bool CleaningUp => cleaningUp;
 
+    /// <summary>A chain end that is not finished, in plain words.</summary>
+    private static string CleanupAnswer(string? answer) => answer switch
+    {
+        "not-tip" => "This machine's renewals have a newer session this computer does not hold. End it from the dashboard (Account, Sessions).",
+        "too-old" => "The server is too old for remote renewal. The earlier sessions stay live until they expire or are ended from the dashboard.",
+        _ => "Not finished yet. The CLI tries again by itself.",
+    };
+
+    /// <summary>The first unfinished answer per server, from <c>{"servers":[{"server","chainEnds":[{"answer"}]}]}</c>.</summary>
+    private static Dictionary<string, string> CleanupAnswers(string stdout)
+    {
+        var found = new Dictionary<string, string>();
+        try
+        {
+            using var json = JsonDocument.Parse(stdout.Trim() is { Length: > 0 } text ? text : "null");
+            if (json.RootElement.ValueKind != JsonValueKind.Object
+                || !json.RootElement.TryGetProperty("servers", out var servers) || servers.ValueKind != JsonValueKind.Array) return found;
+            foreach (var server in servers.EnumerateArray())
+            {
+                if (server.ValueKind != JsonValueKind.Object || RemoteRenewalState.Text(server, "server") is not { } address
+                    || !server.TryGetProperty("chainEnds", out var ends) || ends.ValueKind != JsonValueKind.Array) continue;
+                foreach (var end in ends.EnumerateArray())
+                {
+                    if (end.ValueKind == JsonValueKind.Object && RemoteRenewalState.Text(end, "answer") is { } answer
+                        && answer is not ("ended" or "dropped" or "unknown") && !found.ContainsKey(Key(address)))
+                        found[Key(address)] = answer;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // No answers: the general message.
+        }
+        return found;
+    }
+
+    private static string Key(string address) => address.TrimEnd('/');
+
     // Quitting
 
     /// <summary>Ends every run the app started; their requests stay in the CLI's journal.</summary>
@@ -744,6 +816,7 @@ public sealed class RemoteRenewalController : ObservableObject
         List<CliProcess> processes;
         lock (gate)
         {
+            stopping = true;
             foreach (var run in running.Values) run.Stopped = true;
             processes = [.. running.Values.Select(r => r.Process), .. enrollWaits.Values];
         }
@@ -761,7 +834,7 @@ public sealed class RemoteRenewalController : ObservableObject
         var address = server.Server;
         bool isRunning, isCancelling, busy;
         (string Url, DateTimeOffset? ExpiresAt)? confirm = null;
-        string? toggleMessage;
+        string? toggleMessage, cleanupFor;
         lock (gate)
         {
             isRunning = running.ContainsKey(address);
@@ -769,9 +842,13 @@ public sealed class RemoteRenewalController : ObservableObject
             busy = toggling.ContainsKey(address);
             if (confirming.TryGetValue(address, out var c)) confirm = c;
             toggleMessage = toggleMessages.GetValueOrDefault(address);
+            cleanupFor = cleanupMessages.GetValueOrDefault(Key(address));
         }
         var last = LastResult(server);
-        var waiting = (isRunning || state.Pending is not null) && !isCancelling;
+        // A request in the CLI's journal that a run of the app's left
+        // behind (unreachable, or still waiting at the end of --wait) is
+        // shown by that run's outcome, with Ask on phone to resume it.
+        var waiting = (isRunning || (state.Pending is not null && last is null)) && !isCancelling;
         var waitingUrl = state.Pending?.Url ?? (last?.Outcome == "pending" ? last.Url : null);
         if (waitingUrl is not null && !BrowserController.IsWebLink(waitingUrl)) waitingUrl = null;
 
@@ -785,14 +862,14 @@ public sealed class RemoteRenewalController : ObservableObject
         }
         var retryAfter = RetryAfter(server);
         var enrolled = Enrolled(server);
-        var askable = enrolled && !waiting && !isCancelling && outcome is not null;
+        var askable = enrolled && !isRunning && !isCancelling && (outcome is not null || state.Pending is not null);
         var waitingForRetry = retryAfter is { } r && r > now;
         return new RenewalRow
         {
             Visible = true,
             Waiting = waiting,
             WaitingUrl = waiting ? waitingUrl : null,
-            CanCancel = waiting && caps.Cancel,
+            CanCancel = caps.Cancel && !isCancelling && (isRunning || state.Pending is not null),
             Cancelling = isCancelling,
             OutcomeText = outcome,
             OutcomeIsError = outcomeError,
@@ -808,7 +885,7 @@ public sealed class RemoteRenewalController : ObservableObject
             ChainEndPending = state.ChainEndPending,
             CanCleanUp = state.ChainEndPending && caps.Cleanup && !cleaningUp,
             CleaningUp = state.ChainEndPending && cleaningUp,
-            CleanupMessage = state.ChainEndPending ? cleanupMessage : null,
+            CleanupMessage = state.ChainEndPending ? cleanupFor ?? cleanupMessage : null,
         };
     }
 }

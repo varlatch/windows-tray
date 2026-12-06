@@ -621,6 +621,8 @@ internal sealed class RenewalLines
     private readonly HyperlinkButton cancel;
     private readonly ProgressRing cancelling = Spinner(12);
     private readonly TextBlock outcome = Caption("");
+    /// <summary>Cancel for a request a run left waiting in the CLI's journal.</summary>
+    private readonly HyperlinkButton cancelLeft;
     private readonly StackPanel confirm = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly HyperlinkButton confirmLink;
     private readonly HyperlinkButton stop;
@@ -651,7 +653,15 @@ internal sealed class RenewalLines
         Root.Children.Add(waiting);
 
         outcome.TextWrapping = TextWrapping.Wrap;
-        Root.Children.Add(outcome);
+        outcome.VerticalAlignment = VerticalAlignment.Center;
+        cancelLeft = Link("Cancel", () => app.CancelRenewal(server()), "Cancel the request still waiting");
+        var outcomeLine = new Grid { ColumnSpacing = 4 };
+        outcomeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        outcomeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        outcomeLine.Children.Add(outcome);
+        Grid.SetColumn(cancelLeft, 1);
+        outcomeLine.Children.Add(cancelLeft);
+        Root.Children.Add(outcomeLine);
 
         confirmLink = Link(RenewalText.ConfirmEnrollment, () =>
         {
@@ -711,6 +721,7 @@ internal sealed class RenewalLines
         outcome.Style = Style(row.OutcomeIsError ? "VarlatchErrorText" : "VarlatchCaptionText");
         outcome.TextWrapping = TextWrapping.Wrap;
         outcome.Visibility = Shown(row.OutcomeText is not null);
+        cancelLeft.Visibility = Shown(row.CanCancel && !row.Waiting);
 
         confirmUrl = row.ConfirmUrl;
         confirm.Visibility = Shown(row.ToggleBusy && confirmUrl is not null);
