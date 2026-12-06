@@ -1126,9 +1126,8 @@ public class RemoteRenewalControllerTests
     {
         // 1. Disable stops a hanging whoami first (kill + wait), then runs disable.
         fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_DISABLE_RC"] = "69" });
-        var busy = false;
         var invocation = fake.Invocation();
-        var controller = new RemoteRenewalController(() => invocation, () => now, _ => busy);
+        var controller = new RemoteRenewalController(() => invocation, () => now);
         await controller.CheckCapabilityAsync(new ReleaseVersion(0, 58, 0));
 
         var pending = PendingJson("rr_one", now.AddSeconds(-5), now.AddMinutes(10));
@@ -1164,22 +1163,22 @@ public class RemoteRenewalControllerTests
         Assert.False(controller.IsResuming(Url));
         Assert.Contains("cli session cleanup --json", fake.Calls);
 
-        // 4. External Renew (StopResumeAsync + isServerBusy) stops hanging whoami and skips while busy without losing schedule.
+        // 4. External Renew/Logout (AcquireServerAsync) stops hanging whoami and skips while held without losing schedule.
         fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600" });
         controller.Tick();
         await Until(() => controller.IsResuming(Url) && Whoamis.Count == 4);
-        busy = true;
-        var stopTask = controller.StopResumeAsync(Url);
-        finished = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
-        Assert.Same(stopTask, finished);
-        await stopTask;
+        var leaseTask = controller.AcquireServerAsync(Url);
+        finished = await Task.WhenAny(leaseTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(leaseTask, finished);
+        var lease = await leaseTask;
         Assert.False(controller.IsResuming(Url));
+        Assert.True(controller.Row(disabledPending, now).Working);
         controller.Tick();
-        Assert.Equal(4, Whoamis.Count); // Skipped while busy.
-        busy = false;
+        Assert.Equal(4, Whoamis.Count); // Skipped while held.
         fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "0" });
+        lease.Dispose();
         controller.Tick();
-        await Until(() => Whoamis.Count == 5 && !controller.IsResuming(Url)); // Schedule kept!
+        await Until(() => Whoamis.Count == 5 && !controller.IsResuming(Url));
     }
 
     [Fact]
@@ -1340,12 +1339,11 @@ public class RemoteRenewalControllerTests
         Assert.Equal($"{Url}/me/renewals/rr_b", rowB.WaitingUrl);
         Assert.Null(rowB.OutcomeText);
 
-        // Evaluate prunes A's 69 explanation and does not run whoami for B.
+        // Evaluate prunes A's 69 explanation (and B is eligible for its own resume after 60s).
         controller.Evaluate([serverB], readStartedAt: now);
         Assert.Null(controller.LastResult(serverB));
-        now = now.AddMinutes(2);
-        controller.Tick();
-        Assert.Empty(Whoamis);
+        Assert.True(controller.Row(serverB, now).Waiting);
+        Assert.Null(controller.Row(serverB, now).OutcomeText);
     }
 
     [Fact]
@@ -1386,5 +1384,164 @@ public class RemoteRenewalControllerTests
         await store.RefreshAsync();
         Assert.Equal("crd_new", store.AllServers[0].CredentialId);
         Assert.Equal(ProbeState.Valid, store.ProbeFor(store.AllServers[0])?.State);
+    }
+
+    // Review round 2 exact-sequence tests
+
+    [Fact]
+    public async Task Round2_1_AskOnPhoneHandingOffFromWhoamiWhileDisableClickedCompletesWithoutHang()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_ho" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_ho", now.AddSeconds(-5), now.AddMinutes(10));
+        var server = Expiring(State(pending: pending));
+        controller.Evaluate([server], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // Start a hanging whoami at +60s.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_RENEW"] = "hang", ["FAKE_DISABLE_RC"] = "0" });
+        now = now.AddSeconds(60);
+        controller.Tick();
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 1);
+
+        // Ask on phone begins handing off from whoami while Disable is clicked immediately.
+        controller.AskOnPhone(server);
+        var disableTask = controller.SetEnrolledAsync(Url, false);
+        var finished = await Task.WhenAny(disableTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(disableTask, finished);
+        await disableTask;
+        Assert.False(controller.IsResuming(Url));
+        Assert.False(controller.IsRunning(Url));
+        Assert.Contains($"cli session remote-renewal disable --server {Url}", fake.Calls);
+    }
+
+    [Fact]
+    public async Task Round2_2_WaitEnding75With10SecondsLeftAndTickAtExpiryMinus6sStillRunsFinalWhoamiBeforeExpiry()
+    {
+        // Uses the real wall-clock clock and real one-shot pre-expiry timer so we prove
+        // the dedicated timer fires inside [expiresAt - 5s, expiresAt) without a tick landing there.
+        fake.Set(new() { ["FAKE_RENEW"] = "pending", ["FAKE_REQUEST_ID"] = "rr_timer" });
+        var invocation = fake.Invocation();
+        var controller = new RemoteRenewalController(() => invocation);
+        await controller.CheckCapabilityAsync(new ReleaseVersion(0, 58, 0));
+
+        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(7);
+        var pending = PendingJson("rr_timer", DateTimeOffset.UtcNow.AddMinutes(-9), expiresAt);
+        var server = Expiring(State(pending: pending));
+
+        controller.Evaluate([server], readStartedAt: DateTimeOffset.UtcNow);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Single(Renews);
+        Assert.Empty(Whoamis);
+
+        // Status read sees pending with ~7s left and arms the dedicated one-shot timer for expiresAt - 5s.
+        controller.Evaluate([server], readStartedAt: DateTimeOffset.UtcNow);
+
+        // Simulate a tray tick at expiry - 6s (too early for the 5s window); do NOT tick again.
+        controller.Tick();
+        Assert.Empty(Whoamis);
+
+        // Dedicated one-shot timer fires at expiresAt - 5s (~2s later), strictly before expiresAt.
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.True(DateTimeOffset.UtcNow < expiresAt);
+        Assert.Single(Renews);
+        controller.StopAll();
+    }
+
+    [Fact]
+    public async Task Round2_3_DisableKillsActiveWaitThenReturns69NextReadResumesViaWhoami()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "hang", ["FAKE_DISABLE_RC"] = "69" });
+        var (controller, seen) = await Controller();
+        var pending = PendingJson("rr_dk", now.AddSeconds(-5), now.AddMinutes(10));
+        var server = Expiring(State(pending: pending));
+
+        // Startup --wait is running and active.
+        controller.Evaluate([server], readStartedAt: now);
+        await Until(() => controller.IsRunning(Url) && Renews.Count == 1);
+
+        // Disable kills the active --wait (no 69/75 RenewalResult recorded), then Disable itself fails 69.
+        await controller.SetEnrolledAsync(Url, false);
+        Assert.False(controller.IsRunning(Url));
+        Assert.Empty(seen.Finished);
+        Assert.Null(controller.LastResult(server));
+
+        // Next status read still has pending (and disabled:false because Disable failed).
+        // Level-triggered whoami eligibility does NOT require a prior 69/75 result.
+        controller.Evaluate([server], readStartedAt: now.AddSeconds(1));
+        now = now.AddSeconds(61);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.Single(Renews);
+    }
+
+    [Fact]
+    public async Task Round2_4_SlowDisablePreventsCancelUntilDisableFinished()
+    {
+        fake.Set(new() { ["FAKE_DISABLE_SLEEP"] = "1", ["FAKE_DISABLE_RC"] = "0", ["FAKE_CANCEL"] = "cancelled" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_ser", now.AddSeconds(-5), now.AddMinutes(10));
+        var server = Expiring(State(pending: pending));
+        // Skip startup wait with an initial healthy read, then show pending.
+        controller.Evaluate([Servers(FakeCli.Server(Url, expiresIn: 10))[0]], readStartedAt: now);
+        controller.Evaluate([server], readStartedAt: now.AddSeconds(1));
+
+        // Start slow Disable; verify Working disables Cancel/Toggle/AskOnPhone.
+        var disableTask = controller.SetEnrolledAsync(Url, false);
+        await Until(() => fake.Events.Contains($"start session remote-renewal disable --server {Url}"));
+        var row = controller.Row(server, now.AddSeconds(1));
+        Assert.True(row.Working);
+        Assert.False(row.CanCancel);
+        Assert.False(row.ToggleEnabled);
+        Assert.False(row.AskOnPhoneEnabled);
+
+        // Even if CancelAsync is invoked directly while Disable holds the server, it queues on the semaphore.
+        var cancelTask = controller.CancelAsync(Url);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain($"start session renew --remote --cancel --server {Url} --json", fake.Events);
+
+        await Task.WhenAll(disableTask, cancelTask);
+        var events = fake.Events.ToList();
+        var disableEnd = events.IndexOf($"end session remote-renewal disable --server {Url}");
+        var cancelStart = events.IndexOf($"start session renew --remote --cancel --server {Url} --json");
+        Assert.True(disableEnd >= 0 && cancelStart > disableEnd,
+                    $"Expected disable to end before cancel started; events: {string.Join(" | ", events)}");
+    }
+
+    [Fact]
+    public async Task Round2_5_VerifyCompletingAfterNewerOfflinePollStillShowsProbeResult()
+    {
+        var liveStatus = FakeCli.Status(FakeCli.Server(Url, expiresIn: 10, expiring: false, credentialId: "crd_x"));
+        var probeServerJson = $"{{\"server\":\"{Url}\",\"name\":null,\"issuedAt\":\"2026-12-05T10:00:00.000Z\"," +
+                              $"\"expiresAt\":\"2099-01-01T12:00:00.000Z\",\"credentialId\":\"crd_x\"," +
+                              $"\"expired\":false,\"expiring\":false,\"probe\":{{\"state\":\"valid\",\"detail\":null}}}}";
+        var probeStatus = FakeCli.Status(probeServerJson);
+
+        fake.SetStatus(liveStatus);
+        fake.SetProbe(probeStatus);
+        fake.Set(new() { ["FAKE_PROBE_SLEEP"] = "1" });
+        var store = new SessionStore(new Preferences(cliPath: FakeCli.ScriptPath), fake.System(), clock: () => now);
+
+        // Start a slow Verify (seq 1).
+        var verifyTask = store.VerifyAsync();
+        await Until(() => fake.Calls.Contains("cli status --probe --json"));
+
+        // While Verify is in flight, a newer offline poll (seq 2) runs and finishes first.
+        now = now.AddMilliseconds(50);
+        await store.RefreshAsync();
+        Assert.Single(store.AllServers);
+        Assert.Null(store.ProbeFor(store.AllServers[0]));
+
+        // Verify completes AFTER the newer offline poll: its probe result MUST still be shown.
+        now = now.AddSeconds(1);
+        await verifyTask;
+        Assert.Equal("crd_x", store.AllServers[0].CredentialId);
+        Assert.Equal(ProbeState.Valid, store.ProbeFor(store.AllServers[0])?.State);
+
+        // And if the credential later changes to crd_other, the old probe does not match and is dropped.
+        fake.SetStatus(FakeCli.Status(FakeCli.Server(Url, expiresIn: 10, expiring: false, credentialId: "crd_other")));
+        now = now.AddSeconds(2);
+        await store.RefreshAsync();
+        Assert.Null(store.ProbeFor(store.AllServers[0]));
     }
 }

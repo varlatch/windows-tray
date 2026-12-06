@@ -72,6 +72,8 @@ public sealed class FakeCli
 
     public IReadOnlyList<string> Calls => Lines("calls.log");
 
+    public IReadOnlyList<string> Events => Lines("events.log");
+
     public IReadOnlyList<string> EnvironmentSeen => Lines("env.log");
 
     private IReadOnlyList<string> Lines(string file)

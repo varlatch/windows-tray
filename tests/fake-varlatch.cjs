@@ -20,6 +20,7 @@
 //   FAKE_VERSION      what --version reports (default 0.15.1)
 //   FAKE_NO_STATUS    set: act like a CLI from before `status`
 //   FAKE_STATUS_SLEEP seconds offline `status` waits before printing (default 0)
+//   FAKE_PROBE_SLEEP  seconds `status --probe` waits before printing (default 0)
 //   FAKE_LOGIN_SLEEP  seconds a browser sign-in waits (default 0)
 //   FAKE_LOGIN_RC     its exit status (default 0)
 //   FAKE_REVOKE_FAIL  set: a sign-in reports that the old credential stayed
@@ -66,6 +67,7 @@ try {
 const set = (name) => Boolean(vars[name]);
 const args = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, "calls.log"), `cli ${args.join(" ")}\n`);
+fs.appendFileSync(path.join(dir, "events.log"), `start ${args.join(" ")}\n`);
 
 const out = (text) => process.stdout.write(text + "\n");
 const err = (text) => process.stderr.write(text + "\n");
@@ -121,6 +123,9 @@ async function main() {
       const output = (isProbe ? read("probe.json") : null) ?? read("status.json") ?? '{"version":1,"servers":[],"repo":null}\n';
       if (!isProbe && Number(vars.FAKE_STATUS_SLEEP || 0) > 0) {
         await sleep(Number(vars.FAKE_STATUS_SLEEP));
+      }
+      if (isProbe && Number(vars.FAKE_PROBE_SLEEP || 0) > 0) {
+        await sleep(Number(vars.FAKE_PROBE_SLEEP));
       }
       process.stdout.write(output);
       return 0;
@@ -436,5 +441,6 @@ async function browser() {
 }
 
 main().then((code) => {
+  fs.appendFileSync(path.join(dir, "events.log"), `end ${args.join(" ")}\n`);
   process.exitCode = code;
 });

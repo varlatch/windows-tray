@@ -6,9 +6,9 @@ namespace VarlatchKit;
 // Renewing a machine's session from another device, such as a phone
 // (Varlatch ADR-0074). The app talks to the CLI only: it reads the state from
 // `status --json`, which stays offline, and runs `session renew --remote`,
-// `session remote-renewal enable|disable` and `session cleanup`. The CLI's
-// journal is the memory of what was already asked for; the app keeps nothing
-// of it on disk.
+// `session remote-renewal enable|disable`, `session cleanup`, and `whoami`.
+// The CLI's journal is the memory of what was already asked for; the app keeps
+// nothing of it on disk.
 
 /// <summary>A request waiting for approval, from <c>status --json</c>.</summary>
 /// <param name="Url">The request page. It holds no secret.</param>
@@ -269,9 +269,12 @@ public sealed record RenewalRow
     /// <summary>The installed CLI has <c>session renew --remote</c>.</summary>
     public bool Visible { get; init; }
 
+    /// <summary>A user action (Cancel, Enable, Disable, Cleanup, Sign-in, Logout) holds or is queued on this server.</summary>
+    public bool Working { get; init; }
+
     /// <summary>A request waits: "Waiting for approval on another device".</summary>
     public bool Waiting { get; init; }
-    /// <summary>The request page, opened on a click; null until the CLI has a request id.</summary>
+    /// <summary>The request page, opened on a click; kept while a pending request stays in the journal.</summary>
     public string? WaitingUrl { get; init; }
     public bool CanCancel { get; init; }
     public bool Cancelling { get; init; }
@@ -293,7 +296,7 @@ public sealed record RenewalRow
     public bool Disabled { get; init; }
     /// <summary>Plain-words note when <see cref="Disabled"/> is true.</summary>
     public string? DisabledNote { get; init; }
-    public bool ToggleEnabled => ShowToggle && !ToggleBusy && !Disabled;
+    public bool ToggleEnabled => ShowToggle && !ToggleBusy && !Disabled && !Working;
     public bool ToggleBusy { get; init; }
     /// <summary>The enrollment's confirmation page, while it waits for the person.</summary>
     public string? ConfirmUrl { get; init; }
@@ -313,21 +316,16 @@ public sealed record RenewalRow
 /// offers <b>Ask on phone</b> after an outcome, and the per-server switch.
 /// </summary>
 /// <remarks>
-/// The automatic run is <c>session renew --remote --server &lt;url&gt; --wait --json</c>:
-/// at start-up for a server with a waiting request (to finish it), and
-/// otherwise once per stored session, when it is expiring or expired at most
-/// <see cref="GraceWindow"/> ago, is enrolled, and has no outcome recorded.
-/// The CLI records every outcome for the session it renews, so after a
-/// denial, an expiry, a cancel or a refusal the app does not ask again on
-/// its own. In memory only, the app never runs two at once for one server,
-/// and waits <see cref="RetryDelay"/> before asking again after a run that
-/// recorded nothing (an unreachable server).
+/// Every CLI child for a server (--wait, whoami, cancel, enable, disable,
+/// cleanup, sign-in, logout) runs only while holding that server's
+/// <see cref="SemaphoreSlim"/>. Background work (--wait and whoami) runs with a
+/// <see cref="CancellationToken"/>; user actions cancel the server's background
+/// tokens, await the semaphore, and then run. Global cleanup acquires every
+/// server's semaphore in sorted address order.
 ///
-/// Every run is a child in the app's job object, so it ends with the app;
-/// <see cref="StopAll"/> ends them at once. Ending a <c>--wait</c> does not
-/// cancel its request: the CLI keeps it in its journal.
-///
-/// Made and used on the UI thread, like <see cref="SessionStore"/>.
+/// Every child runs in the app's job object, so it ends with the app;
+/// <see cref="StopAll"/> cancels them all at once. Ending a <c>--wait</c> does
+/// not cancel its request: the CLI keeps it in its journal.
 /// </remarks>
 public sealed class RemoteRenewalController : ObservableObject
 {
@@ -345,12 +343,15 @@ public sealed class RemoteRenewalController : ObservableObject
     public static readonly TimeSpan ResumeMaxInterval = TimeSpan.FromMinutes(10);
     /// <summary>Upper bound for <c>whoami</c> resume checks when <c>pending.expiresAt</c> is missing.</summary>
     public static readonly TimeSpan ResumeMaxWindow = TimeSpan.FromMinutes(15);
-    /// <summary>How far before <c>pending.expiresAt</c> a final pre-expiry <c>whoami</c> check runs when backoff would overshoot expiry.</summary>
+    /// <summary>How far before <c>pending.expiresAt</c> the final pre-expiry <c>whoami</c> check is armed.</summary>
     public static readonly TimeSpan PreExpiryLead = TimeSpan.FromSeconds(5);
+
+    private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromDays(1);
+    private static readonly TimeSpan TimerJitterTolerance = TimeSpan.FromMilliseconds(250);
 
     private readonly Func<CliInvocation?> cli;
     private readonly Func<DateTimeOffset> clock;
-    private readonly Func<string, bool>? isServerBusy;
+    private readonly Func<TimeSpan, Action, IDisposable> scheduleOneShot;
     private readonly object gate = new();
 
     private RemoteRenewalCapabilities capabilities;
@@ -363,16 +364,28 @@ public sealed class RemoteRenewalController : ObservableObject
     private DateTimeOffset? lastAppliedReadStarted;
     private bool startupDone;
 
-    private sealed class Run(CliProcess process, bool automatic, string? credentialId, PendingRenewal? pending)
+    private sealed class WaitRun(string address, bool automatic, string? credentialId, PendingRenewal? pending)
     {
-        public CliProcess Process { get; } = process;
+        public string Address { get; } = address;
         public bool Automatic { get; } = automatic;
         public string? CredentialId { get; } = credentialId;
         public PendingRenewal? Pending { get; } = pending;
-        /// <summary>The pending request (id and url) observed in <c>status --json</c> while this run was in flight.</summary>
+        /// <summary>The pending request (id and url) observed in <c>status --json</c> while this wait ran.</summary>
         public PendingRenewal? SeenPending { get; set; }
-        /// <summary>Ended by the app (Cancel, quitting): no outcome to show.</summary>
-        public bool Stopped { get; set; }
+    }
+
+    /// <summary>One serializer per server address (normalized by <see cref="Key"/>).</summary>
+    private sealed class ServerSlot
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        /// <summary>Interruptible work (--wait or whoami) holding or waiting on <see cref="Gate"/>.</summary>
+        public List<CancellationTokenSource> Interruptibles { get; } = [];
+        /// <summary>Active or queued user actions (Cancel, Disable, Enable, CleanUp, Renew, Logout).</summary>
+        public int UserActions { get; set; }
+        /// <summary>Active --wait metadata while holding <see cref="Gate"/>.</summary>
+        public WaitRun? ActiveWait { get; set; }
+        /// <summary>Server address while a background <c>whoami</c> holds <see cref="Gate"/>.</summary>
+        public string? ResumingAddress { get; set; }
     }
 
     private sealed record RecordedResult(
@@ -404,21 +417,16 @@ public sealed class RemoteRenewalController : ObservableObject
         public DateTimeOffset? ExpiresAt { get; set; } = expiresAt;
     }
 
-    private sealed class ResumeRun(CliProcess process)
-    {
-        public CliProcess Process { get; } = process;
-        public bool Stopped { get; set; }
-    }
-
-    private readonly Dictionary<string, Run> running = [];
+    private readonly Dictionary<string, ServerSlot> slots = [];
     private readonly HashSet<string> cancelling = [];
     /// <summary>The last result per server, for the session it was asked for.</summary>
     private readonly Dictionary<string, RecordedResult> results = [];
-    /// <summary>When an automatic run for a session last ended, per server.</summary>
+    /// <summary>When a --wait run for a session last ended, per server.</summary>
     private readonly Dictionary<string, (string? CredentialId, DateTimeOffset At)> autoTried = [];
     /// <summary>Bounded <c>whoami</c> resume schedule per server while a pending request stays set.</summary>
     private readonly Dictionary<string, ResumeState> resumeStates = [];
-    private readonly Dictionary<string, ResumeRun> resuming = [];
+    /// <summary>Dedicated one-shot pre-expiry timers armed for <c>expiresAt - 5s</c>, per server.</summary>
+    private readonly Dictionary<string, (string RequestId, DateTimeOffset ExpiresAt, IDisposable Timer)> preExpiryTimers = [];
 
     private enum Toggle { Enabling, Confirming, Disabling }
     private readonly Dictionary<string, Toggle> toggling = [];
@@ -434,11 +442,17 @@ public sealed class RemoteRenewalController : ObservableObject
     private bool stopping;
 
     public RemoteRenewalController(Func<CliInvocation?> cli, Func<DateTimeOffset>? clock = null,
-                                   Func<string, bool>? isServerBusy = null)
+                                   Func<TimeSpan, Action, IDisposable>? scheduleOneShot = null)
     {
         this.cli = cli;
         this.clock = clock ?? (() => DateTimeOffset.Now);
-        this.isServerBusy = isServerBusy;
+        this.scheduleOneShot = scheduleOneShot ?? DefaultOneShot;
+    }
+
+    private static IDisposable DefaultOneShot(TimeSpan delay, Action callback)
+    {
+        var due = delay <= TimeSpan.Zero ? TimeSpan.Zero : delay > MaxTimerDelay ? MaxTimerDelay : delay;
+        return new Timer(_ => callback(), null, due, Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>A run ended with an outcome; <c>true</c> when the app started it on its own.</summary>
@@ -451,6 +465,45 @@ public sealed class RemoteRenewalController : ObservableObject
     public event Action? NeedsRefresh;
 
     public RemoteRenewalCapabilities Capabilities { get => capabilities; private set => Set(ref capabilities, value); }
+
+    private ServerSlot SlotForLocked(string server)
+    {
+        var key = Key(server);
+        if (!slots.TryGetValue(key, out var slot)) slots[key] = slot = new ServerSlot();
+        return slot;
+    }
+
+    private static List<CancellationTokenSource> DrainInterruptiblesLocked(ServerSlot slot)
+    {
+        if (slot.Interruptibles.Count == 0) return [];
+        var copy = new List<CancellationTokenSource>(slot.Interruptibles);
+        slot.Interruptibles.Clear();
+        return copy;
+    }
+
+    private static void CancelAll(List<CancellationTokenSource> sources)
+    {
+        foreach (var cts in sources)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private static void DisposeTimers(List<IDisposable> timers)
+    {
+        foreach (var timer in timers) timer.Dispose();
+    }
+
+    private static async Task<CliResult> RunProcessAsync(CliProcess process, TimeSpan timeout, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return new CliResult(127) { Signaled = true };
+        using var reg = ct.Register(() => process.Terminate());
+        if (ct.IsCancellationRequested) return new CliResult(127) { Signaled = true };
+        process.Start(timeout);
+        if (ct.IsCancellationRequested) process.Terminate();
+        return await process.WaitAsync();
+    }
 
     // Whether the CLI has it
 
@@ -489,12 +542,12 @@ public sealed class RemoteRenewalController : ObservableObject
         }
     }
 
-    // The automatic run
+    // The automatic run and level-triggered background resume
 
     /// <summary>
-    /// After each read of <c>status --json</c>: prunes stale results, starts
-    /// the runs the rules ask for, and reconciles level-triggered <c>whoami</c>
-    /// resume checks while a pending request stays set.
+    /// After each read of <c>status --json</c>: prunes stale results, arms
+    /// pre-expiry timers, starts automatic runs, and reconciles level-triggered
+    /// <c>whoami</c> resume checks while a pending request stays set.
     /// </summary>
     /// <param name="readStartedAt">
     /// When the <c>status --json</c> command started; a 69/75 explanation is
@@ -516,18 +569,23 @@ public sealed class RemoteRenewalController : ObservableObject
         var now = clock();
         var readAt = readStartedAt ?? now;
         var present = shown.Select(s => s.Server).ToHashSet();
-        List<CliProcess> toStop = [];
+        var presentKeys = shown.Select(s => Key(s.Server)).ToHashSet();
+        List<CancellationTokenSource> toCancel = [];
+        List<IDisposable> timersToDispose = [];
         var prunedResults = false;
         lock (gate)
         {
             foreach (var gone in resumeStates.Keys.Where(k => !present.Contains(k)).ToList())
                 resumeStates.Remove(gone);
-            foreach (var gone in resuming.Keys.Where(k => !present.Contains(k)).ToList())
+            foreach (var gone in preExpiryTimers.Keys.Where(k => !present.Contains(k)).ToList())
             {
-                var r = resuming[gone];
-                r.Stopped = true;
-                toStop.Add(r.Process);
-                resuming.Remove(gone);
+                timersToDispose.Add(preExpiryTimers[gone].Timer);
+                preExpiryTimers.Remove(gone);
+            }
+            foreach (var (slotKey, slot) in slots)
+            {
+                if (!presentKeys.Contains(slotKey) && slot.ResumingAddress is not null)
+                    toCancel.AddRange(DrainInterruptiblesLocked(slot));
             }
             foreach (var gone in results.Keys.Where(k => !present.Contains(k)).ToList())
             {
@@ -544,10 +602,11 @@ public sealed class RemoteRenewalController : ObservableObject
             {
                 var address = server.Server;
                 var state = server.RemoteRenewal;
-                if (running.TryGetValue(address, out var activeRun) && activeRun.CredentialId == server.CredentialId
+                var slot = SlotForLocked(address);
+                if (slot.ActiveWait is { } activeWait && activeWait.CredentialId == server.CredentialId
                     && state.Pending is { } seenPending)
                 {
-                    activeRun.SeenPending = seenPending;
+                    activeWait.SeenPending = seenPending;
                 }
                 if (toggleMessages.TryGetValue(address, out var tm) && tm.CredentialId != server.CredentialId)
                     toggleMessages.Remove(address);
@@ -572,29 +631,54 @@ public sealed class RemoteRenewalController : ObservableObject
                         prunedResults = true;
                     }
                 }
+                // Arm/re-arm the dedicated one-shot pre-expiry timer on each status read;
+                // cancel when pending clears, expires, or the request id changes.
+                if (preExpiryTimers.Remove(address, out var oldTimer))
+                    timersToDispose.Add(oldTimer.Timer);
+                if (!stopping && state.Pending is { ExpiresAt: { } exp } pendingForTimer && exp > now)
+                {
+                    var reqId = PendingKey(pendingForTimer);
+                    var delay = (exp - PreExpiryLead) - now;
+                    if (delay > TimeSpan.Zero)
+                    {
+                        var capturedAddress = address;
+                        var capturedId = reqId;
+                        var timer = scheduleOneShot(delay, () => OnPreExpiryTimer(capturedAddress, capturedId));
+                        preExpiryTimers[address] = (reqId, exp, timer);
+                    }
+                }
             }
         }
-        foreach (var process in toStop) process.Terminate();
+        CancelAll(toCancel);
+        DisposeTimers(timersToDispose);
         if (prunedResults) Announce(nameof(Results));
 
         foreach (var server in shown)
         {
-            if (IsActionInFlight(server.Server)) continue;
+            if (IsBusyLocked(server.Server)) continue;
             var state = server.RemoteRenewal;
             if (startup && state.Pending is not null && !state.Disabled && !HasPendingResult(server))
-                Start(server, automatic: true);
+                StartAutomatic(server);
             else if (ShouldAsk(server, now))
-                Start(server, automatic: true);
+                StartAutomatic(server);
         }
         ReconcileResumes(shown, now, readAt);
     }
 
-    private bool IsActionInFlight(string server)
+    private void OnPreExpiryTimer(string address, string requestId)
     {
+        if (!Capabilities.Renew || servers is not { } shown) return;
+        var now = clock();
         lock (gate)
-            return running.ContainsKey(server) || cancelling.Contains(server)
-                   || toggling.ContainsKey(server) || cleaningUp
-                   || isServerBusy?.Invoke(server) == true;
+        {
+            if (stopping) return;
+            if (preExpiryTimers.TryGetValue(address, out var armed) && string.Equals(armed.RequestId, requestId, StringComparison.Ordinal))
+            {
+                armed.Timer.Dispose();
+                preExpiryTimers.Remove(address);
+            }
+        }
+        ReconcileResumes(shown, now, lastReadStarted ?? now, preExpiryTriggerServer: address, preExpiryRequestId: requestId);
     }
 
     /// <summary>
@@ -606,6 +690,16 @@ public sealed class RemoteRenewalController : ObservableObject
         if (!Capabilities.Renew || servers is not { } shown) return;
         var now = clock();
         ReconcileResumes(shown, now, lastReadStarted ?? now);
+    }
+
+    private bool IsBusyLocked(string server)
+    {
+        lock (gate)
+        {
+            if (cleaningUp || stopping) return true;
+            if (!slots.TryGetValue(Key(server), out var slot)) return false;
+            return slot.UserActions > 0 || slot.ActiveWait is not null || slot.ResumingAddress is not null || slot.Gate.CurrentCount == 0;
+        }
     }
 
     private bool HasPendingResult(ServerStatus server)
@@ -679,26 +773,26 @@ public sealed class RemoteRenewalController : ObservableObject
     }
 
     /// <summary>
-    /// Level-triggered resume reconciliation: per server, <c>whoami</c> is
-    /// scheduled while <c>pending</c> is set and not expired and either a
-    /// <c>--wait</c> or <c>--cancel</c> run for that request id ended 69/75,
-    /// or the server is disabled. While an action runs for that server, the
-    /// tick skips without tearing down the schedule.
+    /// Level-triggered resume reconciliation: eligible whenever <c>pending</c>
+    /// is set, not expired, not already closed by a terminal result for that
+    /// exact stale pending, and nothing holds the server's semaphore.
+    /// Does not require a prior 69/75 result.
     /// </summary>
-    private void ReconcileResumes(IReadOnlyList<ServerStatus> shown, DateTimeOffset now, DateTimeOffset readAt)
+    private void ReconcileResumes(IReadOnlyList<ServerStatus> shown, DateTimeOffset now, DateTimeOffset readAt,
+                                  string? preExpiryTriggerServer = null, string? preExpiryRequestId = null)
     {
-        List<(string Address, ResumeState State, DateTimeOffset? ExpiresAt)> toStart = [];
+        List<(string Address, ServerSlot Slot, ResumeState State, DateTimeOffset? ExpiresAt, CancellationTokenSource Cts, CliInvocation Invocation)> toStart = [];
         lock (gate)
         {
-            if (stopping) return;
+            if (stopping || cleaningUp) return;
             foreach (var server in shown)
             {
                 var address = server.Server;
                 var state = server.RemoteRenewal;
-                if (running.ContainsKey(address) || cancelling.Contains(address)
-                    || toggling.ContainsKey(address) || cleaningUp || resuming.ContainsKey(address)
-                    || isServerBusy?.Invoke(address) == true)
+                var slot = SlotForLocked(address);
+                if (slot.UserActions > 0 || slot.ActiveWait is not null || slot.ResumingAddress is not null || slot.Gate.CurrentCount == 0)
                 {
+                    // Skip while any action holds the server; never tear down the schedule.
                     continue;
                 }
                 if (state.Pending is not { } pending)
@@ -716,33 +810,48 @@ public sealed class RemoteRenewalController : ObservableObject
                     resumeStates.Remove(address);
                     continue;
                 }
-                var requestId = PendingKey(pending);
-                var hasPendingResult = results.TryGetValue(address, out var entry)
-                    && entry.CredentialId == server.CredentialId
-                    && IsPendingResult(entry.Result)
-                    && !IsNewerPending(pending, entry, readAt)
-                    && (entry.RequestId is null || string.Equals(entry.RequestId, requestId, StringComparison.Ordinal));
-                var needed = state.Disabled || hasPendingResult;
-                if (!needed)
+                // Do not run whoami on a stale pre-refresh pending snapshot right after
+                // a terminal outcome (such as Cancel succeeding or --wait approving).
+                if (results.TryGetValue(address, out var terminalEntry)
+                    && terminalEntry.CredentialId == server.CredentialId
+                    && !IsPendingResult(terminalEntry.Result)
+                    && !IsNewerPending(pending, terminalEntry, readAt))
                 {
                     resumeStates.Remove(address);
                     continue;
                 }
+                var requestId = PendingKey(pending);
                 if (!resumeStates.TryGetValue(address, out var rs)
                     || rs.CredentialId != server.CredentialId
                     || !string.Equals(rs.RequestId, requestId, StringComparison.Ordinal))
                 {
+                    var hasPriorAttempt =
+                        (results.TryGetValue(address, out var prevEntry)
+                         && prevEntry.CredentialId == server.CredentialId
+                         && IsPendingResult(prevEntry.Result)
+                         && !IsNewerPending(pending, prevEntry, readAt)
+                         && (prevEntry.RequestId is null || string.Equals(prevEntry.RequestId, requestId, StringComparison.Ordinal)));
                     DateTimeOffset candidate;
                     TimeSpan initialDelay;
-                    if (hasPendingResult)
+                    if (hasPriorAttempt)
                     {
-                        candidate = entry!.FinishedAt + ResumeInterval;
+                        candidate = prevEntry!.FinishedAt + ResumeInterval;
                         initialDelay = DoubleCapped(ResumeInterval);
                     }
-                    else
+                    else if (autoTried.TryGetValue(address, out var tried) && tried.CredentialId == server.CredentialId)
+                    {
+                        candidate = tried.At + ResumeInterval;
+                        initialDelay = DoubleCapped(ResumeInterval);
+                    }
+                    else if (state.Disabled)
                     {
                         candidate = now;
                         initialDelay = ResumeInterval;
+                    }
+                    else
+                    {
+                        candidate = now + ResumeInterval;
+                        initialDelay = DoubleCapped(ResumeInterval);
                     }
                     var (initialNextAt, nextIsFinal) = ClampToExpiry(candidate, pending.ExpiresAt);
                     rs = new ResumeState(server.CredentialId, requestId, readAt, now, initialNextAt, initialDelay, nextIsFinal, pending.ExpiresAt);
@@ -763,46 +872,52 @@ public sealed class RemoteRenewalController : ObservableObject
                     resumeStates.Remove(address);
                     continue;
                 }
-                if (rs.FinalPreExpiryMade || now < rs.NextAt) continue;
-                toStart.Add((address, rs, pending.ExpiresAt));
+                if (rs.FinalPreExpiryMade) continue;
+                var fromPreExpiry = preExpiryTriggerServer == address
+                                    && string.Equals(preExpiryRequestId, requestId, StringComparison.Ordinal)
+                                    && pending.ExpiresAt is { } expTrig
+                                    && now >= expTrig - PreExpiryLead - TimerJitterTolerance;
+                if (now < rs.NextAt && !fromPreExpiry) continue;
+                if (cli() is not { } invocation) continue;
+                if (!slot.Gate.Wait(0)) continue;
+
+                var cts = new CancellationTokenSource();
+                slot.Interruptibles.Add(cts);
+                slot.ResumingAddress = address;
+                if (rs.NextIsFinalPreExpiry || fromPreExpiry)
+                {
+                    rs.NextIsFinalPreExpiry = true;
+                    rs.FinalPreExpiryMade = true;
+                }
+                toStart.Add((address, slot, rs, pending.ExpiresAt, cts, invocation));
             }
         }
-        foreach (var (address, rs, expiresAt) in toStart)
-            StartResume(address, rs, expiresAt);
+        foreach (var item in toStart)
+        {
+            Announce(nameof(Resuming));
+            _ = RunWhoamiHoldingGateAsync(item.Address, item.Slot, item.State, item.ExpiresAt, item.Cts, item.Invocation);
+        }
     }
 
-    private void StartResume(string address, ResumeState rs, DateTimeOffset? expiresAt)
+    private async Task RunWhoamiHoldingGateAsync(string address, ServerSlot slot, ResumeState rs, DateTimeOffset? expiresAt,
+                                                 CancellationTokenSource cts, CliInvocation invocation)
     {
-        if (cli() is not { } invocation) return;
-        var process = invocation.Process(["whoami", "--server", address, "--json"]);
-        var run = new ResumeRun(process);
-        lock (gate)
+        var cancelled = false;
+        try
         {
-            if (stopping || running.ContainsKey(address) || cancelling.Contains(address)
-                || toggling.ContainsKey(address) || cleaningUp || resuming.ContainsKey(address)
-                || isServerBusy?.Invoke(address) == true)
-                return;
-            if (!resumeStates.TryGetValue(address, out var cur) || !ReferenceEquals(cur, rs))
-                return;
-            resuming[address] = run;
-            // The final pre-expiry attempt counts only when actually launched.
-            if (rs.NextIsFinalPreExpiry) rs.FinalPreExpiryMade = true;
-        }
-        Announce(nameof(Resuming));
-        process.Start(CommandTimeout);
-        _ = Finish();
-
-        async Task Finish()
-        {
-            await process.WaitAsync();
-            bool stopped;
+            var process = invocation.Process(["whoami", "--server", address, "--json"]);
+            var result = await RunProcessAsync(process, CommandTimeout, cts.Token);
             lock (gate)
             {
-                stopped = run.Stopped;
-                if (resuming.TryGetValue(address, out var current) && ReferenceEquals(current, run))
-                    resuming.Remove(address);
-                if (stopping) return;
-                if (!stopped && resumeStates.TryGetValue(address, out var state) && ReferenceEquals(state, rs))
+                cancelled = cts.IsCancellationRequested || stopping;
+                if (cancelled)
+                {
+                    // If a user action killed a pre-expiry check before it finished,
+                    // do not count that attempt as made.
+                    if (!stopping && result.Signaled && rs.NextIsFinalPreExpiry)
+                        rs.FinalPreExpiryMade = false;
+                }
+                else if (resumeStates.TryGetValue(address, out var state) && ReferenceEquals(state, rs))
                 {
                     var finishedAt = clock();
                     if (state.FinalPreExpiryMade)
@@ -818,39 +933,81 @@ public sealed class RemoteRenewalController : ObservableObject
                     }
                 }
             }
+        }
+        finally
+        {
+            lock (gate)
+            {
+                slot.ResumingAddress = null;
+                slot.Interruptibles.Remove(cts);
+            }
+            cts.Dispose();
+            slot.Gate.Release();
             Announce(nameof(Resuming));
-            if (!stopped) NeedsRefresh?.Invoke();
+            if (!cancelled) NeedsRefresh?.Invoke();
         }
     }
 
     /// <summary>Whether a bounded <c>whoami</c> resume check is running for <paramref name="server"/>.</summary>
     public bool IsResuming(string server)
     {
-        lock (gate) return resuming.ContainsKey(server);
+        lock (gate) return slots.TryGetValue(Key(server), out var slot) && slot.ResumingAddress is not null;
     }
 
     /// <summary>The servers with a <c>whoami</c> resume check in flight.</summary>
     public IReadOnlyList<string> Resuming
     {
-        get { lock (gate) return resuming.Keys.Order().ToList(); }
+        get { lock (gate) return slots.Values.Where(s => s.ResumingAddress is not null).Select(s => s.ResumingAddress!).Order().ToList(); }
+    }
+
+    /// <summary>Whether a user action holds or is queued on <paramref name="server"/>.</summary>
+    public bool IsWorking(string server)
+    {
+        lock (gate) return cleaningUp || (slots.TryGetValue(Key(server), out var slot) && slot.UserActions > 0);
     }
 
     /// <summary>
-    /// Stops any running background <c>whoami</c> for <paramref name="server"/>
-    /// (kill and wait) without tearing down its resume schedule, so at most one
-    /// CLI child runs per server during a user action (Renew, Logout, etc.).
+    /// Acquires exclusive ownership of <paramref name="server"/>'s serializer
+    /// for an external user action (such as browser sign-in, device sign-in, or
+    /// logout), cancelling any running background work first. Dispose the
+    /// returned handle when the action finishes.
+    /// </summary>
+    public async Task<IDisposable> AcquireServerAsync(string server)
+    {
+        ServerSlot slot;
+        List<CancellationTokenSource> toCancel;
+        lock (gate)
+        {
+            slot = SlotForLocked(server);
+            slot.UserActions++;
+            toCancel = DrainInterruptiblesLocked(slot);
+        }
+        CancelAll(toCancel);
+        Announce(nameof(Running));
+        await slot.Gate.WaitAsync();
+        return new ServerLease(this, slot);
+    }
+
+    private sealed class ServerLease(RemoteRenewalController owner, ServerSlot slot) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            lock (owner.gate) slot.UserActions--;
+            slot.Gate.Release();
+            owner.Announce(nameof(Running));
+        }
+    }
+
+    /// <summary>
+    /// Stops any running background work for <paramref name="server"/> (kill
+    /// and wait) without tearing down its resume schedule.
     /// </summary>
     public async Task StopResumeAsync(string server)
     {
-        ResumeRun? active;
-        lock (gate)
-        {
-            if (!resuming.Remove(server, out active)) return;
-            active.Stopped = true;
-        }
-        active.Process.Terminate();
-        await active.Process.WaitAsync();
-        Announce(nameof(Resuming));
+        using var _ = await AcquireServerAsync(server);
     }
 
     /// <summary>Whether the app asks for this session on its own now.</summary>
@@ -865,8 +1022,9 @@ public sealed class RemoteRenewalController : ObservableObject
         if (!due) return false;
         lock (gate)
         {
-            if (cancelling.Contains(server.Server) || toggling.ContainsKey(server.Server) || cleaningUp
-                || isServerBusy?.Invoke(server.Server) == true)
+            if (cleaningUp || stopping) return false;
+            if (slots.TryGetValue(Key(server.Server), out var slot)
+                && (slot.UserActions > 0 || slot.ActiveWait is not null || slot.ResumingAddress is not null || slot.Gate.CurrentCount == 0))
                 return false;
             return !(autoTried.TryGetValue(server.Server, out var tried) && tried.CredentialId == server.CredentialId
                      && now - tried.At < RetryDelay);
@@ -878,91 +1036,175 @@ public sealed class RemoteRenewalController : ObservableObject
 
     public bool IsRunning(string server)
     {
-        lock (gate) return running.ContainsKey(server);
+        lock (gate) return slots.TryGetValue(Key(server), out var slot) && slot.ActiveWait is not null;
     }
 
     /// <summary><b>Ask on phone</b>: a request of the person's own, once <c>retryAfter</c> has passed.</summary>
     public void AskOnPhone(ServerStatus server)
     {
-        if (!Capabilities.Renew || !Enrolled(server) || IsRunning(server.Server)) return;
+        if (!Capabilities.Renew || !Enrolled(server)) return;
         if (RetryAfter(server) is { } after && after > clock()) return;
-        Start(server, automatic: false);
+        StartManual(server);
     }
 
-    private void Start(ServerStatus server, bool automatic)
+    private void StartAutomatic(ServerStatus server)
     {
         var address = server.Server;
         if (cli() is not { } invocation)
         {
             Record(address, server.CredentialId, new RenewalResult(address, RenewalResult.Error, 127, Detail: "the varlatch CLI was not found"),
-                   automatic, server.RemoteRenewal.Pending);
+                   automatic: true, server.RemoteRenewal.Pending);
             return;
         }
-        var process = invocation.Process(["session", "renew", "--remote", "--server", address, "--wait", "--json"]);
-        var run = new Run(process, automatic, server.CredentialId, server.RemoteRenewal.Pending);
-        ResumeRun? activeResume = null;
+        ServerSlot slot;
+        WaitRun wait;
+        CancellationTokenSource cts;
         lock (gate)
         {
-            if (running.ContainsKey(address) || cancelling.Contains(address)
-                || toggling.ContainsKey(address) || cleaningUp)
+            if (stopping || cleaningUp) return;
+            slot = SlotForLocked(address);
+            if (slot.UserActions > 0 || slot.ActiveWait is not null || slot.ResumingAddress is not null || !slot.Gate.Wait(0))
                 return;
-            running[address] = run;
+            cts = new CancellationTokenSource();
+            slot.Interruptibles.Add(cts);
+            wait = new WaitRun(address, automatic: true, server.CredentialId, server.RemoteRenewal.Pending);
+            slot.ActiveWait = wait;
             results.Remove(address);
-            if (resuming.Remove(address, out activeResume)) activeResume.Stopped = true;
         }
         Announce(nameof(Running));
-        if (activeResume is null)
-        {
-            process.Start(WaitTimeout);
-            Started?.Invoke(address);
-        }
-        _ = Finish();
+        _ = RunWaitHoldingGateAsync(address, slot, wait, cts, invocation);
+    }
 
-        async Task Finish()
+    private void StartManual(ServerStatus server)
+    {
+        var address = server.Server;
+        if (cli() is not { } invocation)
         {
-            if (activeResume is not null)
+            Record(address, server.CredentialId, new RenewalResult(address, RenewalResult.Error, 127, Detail: "the varlatch CLI was not found"),
+                   automatic: false, server.RemoteRenewal.Pending);
+            return;
+        }
+        ServerSlot slot;
+        CancellationTokenSource cts;
+        List<CancellationTokenSource> toCancel = [];
+        WaitRun? immediateWait = null;
+        lock (gate)
+        {
+            if (stopping || cleaningUp) return;
+            slot = SlotForLocked(address);
+            if (slot.ActiveWait is not null || slot.UserActions > 0) return;
+            if (slot.Gate.Wait(0))
             {
-                activeResume.Process.Terminate();
-                await activeResume.Process.WaitAsync();
-                Announce(nameof(Resuming));
-                lock (gate)
-                {
-                    if (run.Stopped || stopping)
-                    {
-                        if (running.TryGetValue(address, out var cur) && ReferenceEquals(cur, run)) running.Remove(address);
-                        return;
-                    }
-                }
-                process.Start(WaitTimeout);
-                Started?.Invoke(address);
+                cts = new CancellationTokenSource();
+                slot.Interruptibles.Add(cts);
+                immediateWait = new WaitRun(address, automatic: false, server.CredentialId, server.RemoteRenewal.Pending);
+                slot.ActiveWait = immediateWait;
+                results.Remove(address);
             }
-            var result = await process.WaitAsync();
-            RenewalResult? parsed = null;
-            bool stopped;
+            else
+            {
+                // Handing off from a running background whoami: cancel it, register
+                // our own interruptible token (so a concurrent Disable/Cancel aborts
+                // us cleanly without hanging), and await the semaphore.
+                toCancel = DrainInterruptiblesLocked(slot);
+                cts = new CancellationTokenSource();
+                slot.Interruptibles.Add(cts);
+            }
+        }
+        if (immediateWait is not null)
+        {
+            Announce(nameof(Running));
+            _ = RunWaitHoldingGateAsync(address, slot, immediateWait, cts, invocation);
+            return;
+        }
+        CancelAll(toCancel);
+        _ = AcquireAndRunManualWaitAsync(server, slot, cts, invocation);
+    }
+
+    private async Task AcquireAndRunManualWaitAsync(ServerStatus server, ServerSlot slot, CancellationTokenSource cts, CliInvocation invocation)
+    {
+        var acquired = false;
+        try
+        {
+            await slot.Gate.WaitAsync(cts.Token);
+            acquired = true;
+        }
+        catch (OperationCanceledException)
+        {
+            lock (gate) slot.Interruptibles.Remove(cts);
+            cts.Dispose();
+            return;
+        }
+        var address = server.Server;
+        WaitRun? wait = null;
+        lock (gate)
+        {
+            if (cts.IsCancellationRequested || stopping || cleaningUp || slot.UserActions > 0 || slot.ActiveWait is not null)
+            {
+                slot.Interruptibles.Remove(cts);
+            }
+            else
+            {
+                wait = new WaitRun(address, automatic: false, server.CredentialId, server.RemoteRenewal.Pending);
+                slot.ActiveWait = wait;
+                results.Remove(address);
+            }
+        }
+        if (wait is null)
+        {
+            cts.Dispose();
+            if (acquired) slot.Gate.Release();
+            return;
+        }
+        Announce(nameof(Running));
+        await RunWaitHoldingGateAsync(address, slot, wait, cts, invocation);
+    }
+
+    private async Task RunWaitHoldingGateAsync(string address, ServerSlot slot, WaitRun wait, CancellationTokenSource cts, CliInvocation invocation)
+    {
+        RenewalResult? parsed = null;
+        var shouldNotify = false;
+        try
+        {
+            var process = invocation.Process(["session", "renew", "--remote", "--server", address, "--wait", "--json"]);
+            if (!cts.IsCancellationRequested) Started?.Invoke(address);
+            var result = await RunProcessAsync(process, WaitTimeout, cts.Token);
             lock (gate)
             {
-                stopped = run.Stopped;
-                var seen = run.SeenPending ?? run.Pending;
-                if (running.TryGetValue(address, out var current) && ReferenceEquals(current, run)) running.Remove(address);
+                var stopped = cts.IsCancellationRequested;
+                var seen = wait.SeenPending ?? wait.Pending;
                 var finishedAt = clock();
                 // Any run, the person's too: when it recorded nothing, the
                 // automatic one waits RetryDelay after it.
-                autoTried[address] = (run.CredentialId, finishedAt);
-                if (stopping) return;
-                if (!stopped)
+                autoTried[address] = (wait.CredentialId, finishedAt);
+                if (!stopping)
                 {
-                    parsed = RenewalResult.From(address, result);
-                    RecordLocked(address, run.CredentialId, parsed, finishedAt, seen);
+                    shouldNotify = true;
+                    if (!stopped)
+                    {
+                        parsed = RenewalResult.From(address, result);
+                        RecordLocked(address, wait.CredentialId, parsed, finishedAt, seen);
+                    }
                 }
             }
-            if (parsed is not null)
-            {
-                Announce(nameof(Results));
-                Finished?.Invoke(parsed, automatic);
-            }
-            Announce(nameof(Running));
-            NeedsRefresh?.Invoke();
         }
+        finally
+        {
+            lock (gate)
+            {
+                if (ReferenceEquals(slot.ActiveWait, wait)) slot.ActiveWait = null;
+                slot.Interruptibles.Remove(cts);
+            }
+            cts.Dispose();
+            slot.Gate.Release();
+        }
+        if (parsed is not null)
+        {
+            Announce(nameof(Results));
+            Finished?.Invoke(parsed, wait.Automatic);
+        }
+        Announce(nameof(Running));
+        if (shouldNotify) NeedsRefresh?.Invoke();
     }
 
     private void Record(string server, string? credentialId, RenewalResult result, bool automatic, PendingRenewal? pending = null)
@@ -1001,7 +1243,7 @@ public sealed class RemoteRenewalController : ObservableObject
     /// <summary>The servers with a run in flight, for the debug state.</summary>
     public IReadOnlyList<string> Running
     {
-        get { lock (gate) return running.Keys.Order().ToList(); }
+        get { lock (gate) return slots.Values.Where(s => s.ActiveWait is not null).Select(s => s.ActiveWait!.Address).Order().ToList(); }
     }
 
     /// <summary>The last results, for the debug state.</summary>
@@ -1036,50 +1278,59 @@ public sealed class RemoteRenewalController : ObservableObject
     // Cancel
 
     /// <summary>
-    /// Cancels the waiting request: ends the app's own <c>--wait</c> for the
-    /// server first, then runs <c>session renew --remote --cancel</c>.
+    /// Cancels the waiting request: cancels any background work on the server,
+    /// acquires its serializer, then runs <c>session renew --remote --cancel</c>.
     /// </summary>
     public async Task CancelAsync(string server)
     {
         if (!Capabilities.Cancel) return;
-        Run? run;
-        ResumeRun? activeResume = null;
+        ServerSlot slot;
+        List<CancellationTokenSource> toCancel;
+        string? waitCred;
+        PendingRenewal? waitPending;
         var pending = PendingOf(server);
         lock (gate)
         {
             if (!cancelling.Add(server)) return;
-            running.TryGetValue(server, out run);
-            if (run is not null) run.Stopped = true;
-            if (resuming.Remove(server, out activeResume)) activeResume.Stopped = true;
+            slot = SlotForLocked(server);
+            slot.UserActions++;
+            waitCred = slot.ActiveWait?.CredentialId;
+            waitPending = slot.ActiveWait?.SeenPending ?? slot.ActiveWait?.Pending;
+            toCancel = DrainInterruptiblesLocked(slot);
+        }
+        CancelAll(toCancel);
+        Announce(nameof(Running));
+        await slot.Gate.WaitAsync();
+        RenewalResult? outcome = null;
+        try
+        {
+            if (cli() is not { } invocation)
+            {
+                outcome = new RenewalResult(server, RenewalResult.Error, 127, Detail: "the varlatch CLI was not found");
+            }
+            else
+            {
+                var result = await invocation.RunAsync(["session", "renew", "--remote", "--cancel", "--server", server, "--json"], CommandTimeout);
+                outcome = RenewalResult.From(server, result);
+            }
+        }
+        finally
+        {
+            lock (gate)
+            {
+                cancelling.Remove(server);
+                slot.UserActions--;
+                if (outcome is not null)
+                    RecordLocked(server, waitCred ?? CredentialOf(server), outcome, clock(), waitPending ?? pending);
+            }
+            slot.Gate.Release();
+        }
+        if (outcome is not null)
+        {
+            Announce(nameof(Results));
+            Finished?.Invoke(outcome, false);
         }
         Announce(nameof(Running));
-        if (activeResume is not null)
-        {
-            activeResume.Process.Terminate();
-            await activeResume.Process.WaitAsync();
-        }
-        if (run is not null)
-        {
-            run.Process.Terminate();
-            await run.Process.WaitAsync();
-        }
-        RenewalResult outcome;
-        if (cli() is not { } invocation)
-        {
-            outcome = new RenewalResult(server, RenewalResult.Error, 127, Detail: "the varlatch CLI was not found");
-        }
-        else
-        {
-            var result = await invocation.RunAsync(["session", "renew", "--remote", "--cancel", "--server", server, "--json"], CommandTimeout);
-            outcome = RenewalResult.From(server, result);
-        }
-        lock (gate)
-        {
-            cancelling.Remove(server);
-            RecordLocked(server, run?.CredentialId ?? CredentialOf(server), outcome, clock(), run?.SeenPending ?? run?.Pending ?? pending);
-        }
-        Announce(nameof(Results));
-        Finished?.Invoke(outcome, false);
         NeedsRefresh?.Invoke();
     }
 
@@ -1097,56 +1348,49 @@ public sealed class RemoteRenewalController : ObservableObject
     public async Task SetEnrolledAsync(string server, bool on)
     {
         if (!Capabilities.Enroll) return;
-        Run? activeWait;
-        ResumeRun? activeResume;
+        ServerSlot slot;
+        List<CancellationTokenSource> toCancel;
         lock (gate)
         {
             if (toggling.ContainsKey(server)) return;
             toggling[server] = on ? Toggle.Enabling : Toggle.Disabling;
             toggleMessages.Remove(server);
-            running.TryGetValue(server, out activeWait);
-            if (activeWait is not null) activeWait.Stopped = true;
-            if (resuming.Remove(server, out activeResume)) activeResume.Stopped = true;
+            slot = SlotForLocked(server);
+            slot.UserActions++;
+            toCancel = DrainInterruptiblesLocked(slot);
         }
+        CancelAll(toCancel);
         Announce(nameof(Toggling));
-        if (activeResume is not null)
-        {
-            activeResume.Process.Terminate();
-            await activeResume.Process.WaitAsync();
-            Announce(nameof(Resuming));
-        }
-        if (activeWait is not null)
-        {
-            activeWait.Process.Terminate();
-            await activeWait.Process.WaitAsync();
-            lock (gate)
-            {
-                if (running.TryGetValue(server, out var current) && ReferenceEquals(current, activeWait))
-                    running.Remove(server);
-            }
-            Announce(nameof(Running));
-        }
+        await slot.Gate.WaitAsync();
         var credentialId = CredentialOf(server);
         string? message = null;
-        if (cli() is not { } invocation)
+        try
         {
-            message = "The varlatch CLI was not found.";
+            if (cli() is not { } invocation)
+            {
+                message = "The varlatch CLI was not found.";
+            }
+            else if (!on)
+            {
+                var result = await invocation.RunAsync(["session", "remote-renewal", "disable", "--server", server], CommandTimeout);
+                if (!result.Succeeded) message = DisableFailure(result);
+            }
+            else
+            {
+                message = await Enable(invocation, server);
+            }
         }
-        else if (!on)
+        finally
         {
-            var result = await invocation.RunAsync(["session", "remote-renewal", "disable", "--server", server], CommandTimeout);
-            if (!result.Succeeded) message = DisableFailure(result);
-        }
-        else
-        {
-            message = await Enable(invocation, server);
-        }
-        lock (gate)
-        {
-            toggling.Remove(server);
-            confirming.Remove(server);
-            enrollWaits.Remove(server);
-            if (message is not null) toggleMessages[server] = (credentialId, message);
+            lock (gate)
+            {
+                toggling.Remove(server);
+                confirming.Remove(server);
+                enrollWaits.Remove(server);
+                slot.UserActions--;
+                if (message is not null) toggleMessages[server] = (credentialId, message);
+            }
+            slot.Gate.Release();
         }
         Announce(nameof(Toggling));
         NeedsRefresh?.Invoke();
@@ -1235,64 +1479,78 @@ public sealed class RemoteRenewalController : ObservableObject
 
     // Chain end pending
 
-    /// <summary><b>Clean up now</b>: <c>session cleanup --json</c>, which retries every server's pending chain end.</summary>
+    /// <summary>
+    /// <b>Clean up now</b>: <c>session cleanup --json</c>, which retries every
+    /// server's pending chain end. Acquires every server's serializer in sorted
+    /// address order so no other CLI child runs concurrently.
+    /// </summary>
     public async Task CleanUpAsync()
     {
         if (!Capabilities.Cleanup) return;
-        List<Run> activeWaits;
-        List<ResumeRun> activeResumes;
+        List<ServerSlot> orderedSlots = [];
+        List<CancellationTokenSource> toCancel = [];
         lock (gate)
         {
             if (cleaningUp) return;
             cleaningUp = true;
             cleanupMessage = null;
             cleanupMessages.Clear();
-            activeWaits = [.. running.Values];
-            foreach (var w in activeWaits) w.Stopped = true;
-            running.Clear();
-            activeResumes = [.. resuming.Values];
-            foreach (var r in activeResumes) r.Stopped = true;
-            resuming.Clear();
-        }
-        Announce(nameof(CleaningUp));
-        if (activeResumes.Count > 0)
-        {
-            foreach (var r in activeResumes) r.Process.Terminate();
-            await Task.WhenAll(activeResumes.Select(r => r.Process.WaitAsync()));
-            Announce(nameof(Resuming));
-        }
-        if (activeWaits.Count > 0)
-        {
-            foreach (var w in activeWaits) w.Process.Terminate();
-            await Task.WhenAll(activeWaits.Select(w => w.Process.WaitAsync()));
-            Announce(nameof(Running));
-        }
-        string? message = null;
-        if (cli() is not { } invocation)
-        {
-            message = "The varlatch CLI was not found.";
-        }
-        else
-        {
-            var result = await invocation.RunAsync(["session", "cleanup", "--json"], CommandTimeout);
-            if (!result.Succeeded)
+            var allKeys = new SortedSet<string>(slots.Keys, StringComparer.Ordinal);
+            if (servers is not null)
             {
-                var left = result.LaunchError is null && !result.TimedOut && result.ExitCode == RenewalExit.Unreachable;
-                message = left
-                    ? CleanupAnswer(null)
-                    : "Clean up failed" + (result.LastErrorLines(1) is { Length: > 0 } d ? ": " + d : ".");
-                if (left)
+                foreach (var s in servers) allKeys.Add(Key(s.Server));
+            }
+            foreach (var key in allKeys)
+            {
+                var slot = SlotForLocked(key);
+                slot.UserActions++;
+                toCancel.AddRange(DrainInterruptiblesLocked(slot));
+                orderedSlots.Add(slot);
+            }
+        }
+        CancelAll(toCancel);
+        Announce(nameof(CleaningUp));
+        var acquired = new List<ServerSlot>(orderedSlots.Count);
+        string? message = null;
+        try
+        {
+            foreach (var slot in orderedSlots)
+            {
+                await slot.Gate.WaitAsync();
+                acquired.Add(slot);
+            }
+            if (cli() is not { } invocation)
+            {
+                message = "The varlatch CLI was not found.";
+            }
+            else
+            {
+                var result = await invocation.RunAsync(["session", "cleanup", "--json"], CommandTimeout);
+                if (!result.Succeeded)
                 {
-                    var answers = CleanupAnswers(result.Stdout);
-                    lock (gate)
-                        foreach (var (address, answer) in answers) cleanupMessages[address] = CleanupAnswer(answer);
+                    var left = result.LaunchError is null && !result.TimedOut && result.ExitCode == RenewalExit.Unreachable;
+                    message = left
+                        ? CleanupAnswer(null)
+                        : "Clean up failed" + (result.LastErrorLines(1) is { Length: > 0 } d ? ": " + d : ".");
+                    if (left)
+                    {
+                        var answers = CleanupAnswers(result.Stdout);
+                        lock (gate)
+                            foreach (var (address, answer) in answers) cleanupMessages[address] = CleanupAnswer(answer);
+                    }
                 }
             }
         }
-        lock (gate)
+        finally
         {
-            cleanupMessage = message;
-            cleaningUp = false;
+            lock (gate)
+            {
+                foreach (var slot in orderedSlots) slot.UserActions--;
+                cleanupMessage = message;
+                cleaningUp = false;
+            }
+            for (var i = acquired.Count - 1; i >= 0; i--)
+                acquired[i].Gate.Release();
         }
         Announce(nameof(CleaningUp));
         NeedsRefresh?.Invoke();
@@ -1343,15 +1601,20 @@ public sealed class RemoteRenewalController : ObservableObject
     /// <summary>Ends every run the app started; their requests stay in the CLI's journal.</summary>
     public void StopAll()
     {
-        List<CliProcess> processes;
+        List<CancellationTokenSource> toCancel = [];
+        List<CliProcess> enrollProcesses;
+        List<IDisposable> timersToDispose;
         lock (gate)
         {
             stopping = true;
-            foreach (var run in running.Values) run.Stopped = true;
-            foreach (var run in resuming.Values) run.Stopped = true;
-            processes = [.. running.Values.Select(r => r.Process), .. resuming.Values.Select(r => r.Process), .. enrollWaits.Values];
+            foreach (var slot in slots.Values) toCancel.AddRange(DrainInterruptiblesLocked(slot));
+            enrollProcesses = [.. enrollWaits.Values];
+            timersToDispose = [.. preExpiryTimers.Values.Select(t => t.Timer)];
+            preExpiryTimers.Clear();
         }
-        foreach (var process in processes) process.Terminate();
+        CancelAll(toCancel);
+        foreach (var process in enrollProcesses) process.Terminate();
+        DisposeTimers(timersToDispose);
     }
 
     // The row
@@ -1363,15 +1626,17 @@ public sealed class RemoteRenewalController : ObservableObject
         if (!caps.Renew) return RenewalRow.Hidden;
         var state = server.RemoteRenewal;
         var address = server.Server;
-        bool isRunning, isCancelling, busy;
+        bool isRunning, isCancelling, busy, working;
         (string Url, DateTimeOffset? ExpiresAt)? confirm = null;
         string? toggleMessage = null;
         string? cleanupFor;
         lock (gate)
         {
-            isRunning = running.ContainsKey(address);
+            var hasSlot = slots.TryGetValue(Key(address), out var slot);
+            isRunning = hasSlot && slot!.ActiveWait is not null;
             isCancelling = cancelling.Contains(address);
             busy = toggling.ContainsKey(address);
+            working = cleaningUp || (hasSlot && slot!.UserActions > 0);
             if (confirming.TryGetValue(address, out var c)) confirm = c;
             if (toggleMessages.TryGetValue(address, out var tm) && tm.CredentialId == server.CredentialId)
                 toggleMessage = tm.Message;
@@ -1412,14 +1677,15 @@ public sealed class RemoteRenewalController : ObservableObject
         return new RenewalRow
         {
             Visible = true,
+            Working = working,
             Waiting = waiting,
             WaitingUrl = waitingUrl,
-            CanCancel = caps.Cancel && !isCancelling && (isRunning || hasPending),
+            CanCancel = caps.Cancel && !isCancelling && !working && (isRunning || hasPending),
             Cancelling = isCancelling,
             OutcomeText = outcome,
             OutcomeIsError = outcomeError,
             ShowAskOnPhone = askable,
-            AskOnPhoneEnabled = askable && !waitingForRetry,
+            AskOnPhoneEnabled = askable && !waitingForRetry && !working,
             AskOnPhoneNote = askable && waitingForRetry ? RenewalText.AskAgainAfter(retryAfter!.Value, now) : null,
             ShowToggle = caps.Enroll,
             ToggleOn = enrolled,

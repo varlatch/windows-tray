@@ -37,6 +37,9 @@ internal sealed class AppController
     private readonly List<string> pendingMigrationResults = [];
     private ReleaseVersion? confirmedNativeRelease;
     private bool nativeTargetChecked;
+    private IDisposable? signInLease;
+    private string? signInLeaseServer;
+    private int signInGeneration;
 
     /// <summary>Servers with a logout running.</summary>
     public HashSet<string> LoggingOut { get; } = [];
@@ -61,7 +64,7 @@ internal sealed class AppController
         Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory);
         SignIn = new SignInController(() => Store.ResolveCli());
         Browser = new BrowserController(() => Store.ResolveCli(), OpenWithWindows, AppPaths.StateDirectory);
-        Renewal = new RemoteRenewalController(() => Store.ResolveCli(), isServerBusy: IsServerBusy);
+        Renewal = new RemoteRenewalController(() => Store.ResolveCli());
         Panel = new PanelWindow(this);
         Tray = new TrayIcon();
         Tray.Clicked += () => TogglePanel();
@@ -86,7 +89,11 @@ internal sealed class AppController
             if (outcome is SignInOutcome.SignedIn) Store.Remember([outcome.Server]);
             Notifier.Post(outcome, DeviceSignIn);
         };
-        SignIn.Finished += () => _ = Store.RefreshAsync();
+        SignIn.Finished += () =>
+        {
+            ReleaseSignInLease();
+            _ = Store.RefreshAsync();
+        };
         // The CLI prints the sign-in page's address; the app opens it, in
         // the browser chosen for the server being signed in to.
         SignIn.LinkFound += (server, link) => OpenLink(link, new OpenTarget.Server(server));
@@ -395,32 +402,59 @@ internal sealed class AppController
 
     // Actions
 
-    private bool IsServerBusy(string server) =>
-        LoggingOut.Contains(server)
-        || (SignIn.State is SignInState.Browser b && b.Server == server)
-        || (SignIn.State is SignInState.Device d && d.Server == server);
+    private void ReleaseSignInLease()
+    {
+        var lease = signInLease;
+        signInLease = null;
+        signInLeaseServer = null;
+        lease?.Dispose();
+    }
 
     /// <summary>Signs in to <paramref name="server"/> in the browser (renewing is the same). While a sign-in waits, opens its link again.</summary>
     public void SignInTo(string server)
     {
-        if (Renewal.IsResuming(server))
+        // Clicking Renew/Log in again while a browser sign-in is already waiting for the same server re-opens its link.
+        if (SignIn.State is SignInState.Browser { Server: var s, Link: { } existingLink } && s == server)
         {
-            _ = StopResumeThenSignIn();
+            OpenLink(existingLink, new OpenTarget.Server(s));
             return;
         }
-        StartSignIn(server);
+        var generation = ++signInGeneration;
+        _ = Run();
 
-        async Task StopResumeThenSignIn()
+        async Task Run()
         {
-            await Renewal.StopResumeAsync(server);
-            Post(() => StartSignIn(server));
+            if (signInLeaseServer != server)
+            {
+                SignIn.Cancel(quietly: true);
+                ReleaseSignInLease();
+                var lease = await Renewal.AcquireServerAsync(server);
+                Post(() =>
+                {
+                    if (quitting || generation != signInGeneration)
+                    {
+                        lease.Dispose();
+                        return;
+                    }
+                    signInLease = lease;
+                    signInLeaseServer = server;
+                    StartSignIn(server);
+                });
+                return;
+            }
+            Post(() =>
+            {
+                if (!quitting && generation == signInGeneration) StartSignIn(server);
+            });
         }
     }
 
     private void StartSignIn(string server)
     {
         // The link again, in the browser chosen for the server that sign-in is for.
-        if (SignIn.SignIn(server, Store.Preferences.TtlArguments) is { } link && SignIn.State is SignInState.Browser pending)
+        var link = SignIn.SignIn(server, Store.Preferences.TtlArguments);
+        if (SignIn.IsIdle) ReleaseSignInLease();
+        else if (link is not null && SignIn.State is SignInState.Browser pending)
             OpenLink(link, new OpenTarget.Server(pending.Server));
     }
 
@@ -445,16 +479,41 @@ internal sealed class AppController
     public void SignInFromAnotherDevice(string server)
     {
         if (!DeviceSignIn) return;
+        var generation = ++signInGeneration;
         _ = Run();
 
         async Task Run()
         {
-            await Renewal.StopResumeAsync(server);
-            await SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
+            if (signInLeaseServer != server)
+            {
+                SignIn.Cancel(quietly: true);
+                ReleaseSignInLease();
+                var lease = await Renewal.AcquireServerAsync(server);
+                if (quitting || generation != signInGeneration)
+                {
+                    lease.Dispose();
+                    return;
+                }
+                signInLease = lease;
+                signInLeaseServer = server;
+            }
+            try
+            {
+                await SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
+            }
+            finally
+            {
+                if (SignIn.IsIdle) ReleaseSignInLease();
+            }
         }
     }
 
-    public void CancelSignIn() => SignIn.Cancel();
+    public void CancelSignIn()
+    {
+        signInGeneration++;
+        SignIn.Cancel();
+        ReleaseSignInLease();
+    }
 
     public void Logout(string server)
     {
@@ -464,8 +523,12 @@ internal sealed class AppController
 
         async Task Run()
         {
-            await Renewal.StopResumeAsync(server);
-            var (succeeded, message) = await Store.LogoutAsync(server);
+            bool succeeded;
+            string message;
+            using (await Renewal.AcquireServerAsync(server))
+            {
+                (succeeded, message) = await Store.LogoutAsync(server);
+            }
             LoggingOut.Remove(server);
             Announce();
             Notifier.PostLogout(server, message, succeeded);
@@ -569,6 +632,7 @@ internal sealed class AppController
         // A sign-in the app started must not outlive it, nor a wait for a
         // remote renewal (its request stays with the CLI).
         SignIn?.Cancel(quietly: true);
+        ReleaseSignInLease();
         Renewal?.StopAll();
         Store?.Stop();
         releaseTimer?.Stop();
