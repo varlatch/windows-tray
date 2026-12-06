@@ -112,6 +112,26 @@ internal sealed class Notifier
         Record($"[browser] {message}");
     }
 
+    /// <summary>
+    /// How a remote renewal ended (ADR-0074). A cancel the person asked for
+    /// here needs no notification; the row says it. Never holds the request
+    /// page's address.
+    /// </summary>
+    public void PostRenewal(RenewalResult result, bool automatic)
+    {
+        if (result.Outcome is "cancelled" or "none" && !automatic) return;
+        // An automatic request that could not reach the server is tried again later, quietly.
+        if (automatic && result.Outcome == "unreachable") return;
+        var host = Sessions.Host(result.Server);
+        var text = RenewalText.Outcome(result.Outcome, result.Rule, result.Detail) ?? "";
+        var title = result.Approved ? "Session renewed" : "Remote renewal";
+        var body = result.Approved ? $"Renewed {host} from another device." : text.Length == 0 ? host : $"{host}: {text}.";
+        Show(title, body, Args(Action.Open, result.Server), [], sound: !result.Approved && !RenewalText.IsGood(result.Outcome),
+             ServerTag(result.Server), "renewal");
+        if (result.Approved) Withdraw(ServerTag(result.Server), ExpiryGroup);
+        Record($"[renewal{(automatic ? "-auto" : "")}] {result.Outcome} {result.Server}");
+    }
+
     public void PostLogout(string server, string message, bool succeeded)
     {
         Show(succeeded ? "Logged out" : "Log out failed", message, Args(Action.Open, server), [], sound: !succeeded,

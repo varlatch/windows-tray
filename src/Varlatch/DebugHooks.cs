@@ -11,7 +11,8 @@ namespace Varlatch;
 /// runs these: dump-state, open-panel, close-panel, settings, refresh, and
 /// these actions on the first server shown (or the one "Log in" would use):
 /// sign-in, device, cancel, verify, logout; browser-refresh (whether the CLI
-/// has <c>browser</c>, and the choices); quit; check-releases (when the
+/// has <c>browser</c>, and the choices); ask-on-phone, cancel-renewal,
+/// remote-renewal-on, remote-renewal-off, cleanup (ADR-0074); quit; check-releases (when the
 /// once-an-hour rule allows), check-releases-now, and install-cli (opens
 /// Terminal).
 /// </summary>
@@ -49,6 +50,11 @@ internal static class DebugHooks
             case "verify": app.Verify(); break;
             case "browser-refresh": app.RefreshBrowser(); break;
             case "logout" when first is not null: app.Logout(first); break;
+            case "ask-on-phone" when first is not null: app.AskOnPhone(first); break;
+            case "cancel-renewal" when first is not null: app.CancelRenewal(first); break;
+            case "remote-renewal-on" when first is not null: app.SetRemoteRenewal(first, true); break;
+            case "remote-renewal-off" when first is not null: app.SetRemoteRenewal(first, false); break;
+            case "cleanup": app.CleanUpRenewals(); break;
             case "quit": app.Quit(); return;
             case "check-releases": app.CheckReleases(TimeSpan.Zero); break;
             case "check-releases-now": app.CheckReleases(TimeSpan.Zero, force: true); break;
@@ -152,6 +158,18 @@ internal static class DebugHooks
                 .Select(i => (JsonNode)$"{i.Install}: {i.Profiles.Count} profiles").ToArray()),
             ["browserHiddenProfiles"] = app.Browser.Hidden.Pairs.Count,
             ["deviceSignIn"] = app.DeviceSignIn,
+            // Remote renewal: what the CLI has, what runs, how the runs
+            // ended. Never a request or confirmation page's address.
+            ["remoteRenewal"] = app.Renewal.Capabilities.ToString(),
+            ["renewalsRunning"] = new JsonArray(app.Renewal.Running.Select(s => (JsonNode)s).ToArray()),
+            ["renewalResults"] = new JsonArray(app.Renewal.Results.Select(e => (JsonNode)$"{e.Key}: {e.Value.Outcome} ({e.Value.ExitCode})").ToArray()),
+            ["renewalRows"] = new JsonArray(store.Servers.Select(s =>
+            {
+                var row = app.Renewal.Row(s, now);
+                var toggle = row.ShowToggle ? row.ToggleOn ? "on" : "off" : "hidden";
+                return (JsonNode)($"{s.Server}: waiting={row.Waiting} outcome={row.OutcomeText ?? "none"} " +
+                                  $"ask={row.ShowAskOnPhone}/{row.AskOnPhoneEnabled} toggle={toggle} chainEnd={row.ChainEndPending}");
+            }).ToArray()),
             ["availableRelease"] = app.AvailableRelease?.ToString() ?? "",
             ["releaseCache"] = JsonSerializer.Serialize(app.Releases.Cache),
             ["verifying"] = store.Verifying,

@@ -108,6 +108,12 @@ public sealed record ServerStatus(string Server)
     /// <summary>From <c>status --probe --json</c> only.</summary>
     public Probe? Probe { get; init; }
 
+    /// <summary>
+    /// Remote renewal (Varlatch ADR-0074). The CLI leaves the field out when
+    /// there is nothing to report, which reads as <see cref="RemoteRenewalState.None"/>.
+    /// </summary>
+    public RemoteRenewalState RemoteRenewal { get; init; } = RemoteRenewalState.None;
+
     internal static ServerStatus? Read(JsonElement element)
     {
         if (element.ValueKind != JsonValueKind.Object) return null;
@@ -122,6 +128,9 @@ public sealed record ServerStatus(string Server)
             ReportsExpiring = element.TryGetProperty("expiring", out _),
             Expiring = Flag(element, "expiring"),
             Probe = element.TryGetProperty("probe", out var probe) ? Probe.Read(probe) : null,
+            RemoteRenewal = element.TryGetProperty("remoteRenewal", out var renewal)
+                ? RemoteRenewalState.Read(renewal)
+                : RemoteRenewalState.None,
         };
 
         static string? Text(JsonElement e, string name) =>

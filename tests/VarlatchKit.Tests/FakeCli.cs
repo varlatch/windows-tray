@@ -80,15 +80,17 @@ public sealed class FakeCli
     public static string Status(params string[] servers) =>
         "{\"version\":1,\"servers\":[" + string.Join(",", servers) + "],\"repo\":null}";
 
+    /// <param name="remoteRenewal">The server's <c>remoteRenewal</c> object, as JSON; left out when null, as the CLI does.</param>
     public static string Server(string url, double expiresIn = 10, double lifetime = 12, bool? expiring = false,
-                                bool expired = false, string credentialId = "crd_x")
+                                bool expired = false, string credentialId = "crd_x", string? remoteRenewal = null)
     {
         var now = DateTimeOffset.UtcNow;
         var expires = now.AddHours(expiresIn);
         var issued = expires.AddHours(-lifetime);
         var expiringField = expiring is { } e ? $",\"expiring\":{(e ? "true" : "false")}" : "";
         return $"{{\"server\":\"{url}\",\"name\":null,\"issuedAt\":\"{Iso(issued)}\",\"expiresAt\":\"{Iso(expires)}\"," +
-               $"\"credentialId\":\"{credentialId}\",\"expired\":{(expired ? "true" : "false")}{expiringField}}}";
+               $"\"credentialId\":\"{credentialId}\",\"expired\":{(expired ? "true" : "false")}{expiringField}" +
+               (remoteRenewal is null ? "" : $",\"remoteRenewal\":{remoteRenewal}") + "}";
     }
 
     private static string Iso(DateTimeOffset date) =>

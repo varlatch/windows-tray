@@ -28,6 +28,20 @@
 //   FAKE_NO_BROWSER   set: act like a CLI from before `browser`
 //   FAKE_LIST_RC      `browser list`'s exit status (default 0)
 //   FAKE_SET_FAIL     set: `browser set` and `unset` are refused
+//   FAKE_NO_SESSION   set: act like a CLI from before `session` (remote renewal)
+//   FAKE_RENEW        how `session renew --remote` ends: approve (default) |
+//                     deny | expire | refuse | pending | unreachable | lapsed |
+//                     chain-ended | sign-in-again | not-enrolled | crash | hang
+//   FAKE_RENEW_SLEEP  seconds it waits first (default 0)
+//   FAKE_RULE         the refusal's rule; FAKE_RETRY_AFTER its retryAfter
+//   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | approved | none
+//   FAKE_ENABLE       how `remote-renewal enable` ends: confirm (default) |
+//                     expire | hang | token-entry | oidc-entry |
+//                     no-sign-in-method | chain-end-pending | blocked |
+//                     too-old | agent-run | already-enrolled
+//   FAKE_DISABLE_RC   `remote-renewal disable`'s exit status (default 0)
+//   FAKE_CLEANUP_RC   `session cleanup`'s exit status (default 0)
+//   FAKE_CLEANUP_ANSWER  its chain end answer for https://vl.example.com
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -69,7 +83,13 @@ async function main() {
       out("Usage: varlatch <command>");
       return 0;
     case "help":
-      if (args[1] === "browser" && !set("FAKE_NO_BROWSER")) {
+      if (args[1] === "session" && !set("FAKE_NO_SESSION")) {
+        out("Usage:");
+        out("  varlatch session renew --remote [--server <url>] [--wait] [--cancel] [--json]");
+        out("  varlatch session remote-renewal enable [--server <url>] [--no-wait] [--json]");
+        out("  varlatch session remote-renewal disable [--server <url>]");
+        out("  varlatch session cleanup [--json]");
+      } else if (args[1] === "browser" && !set("FAKE_NO_BROWSER")) {
         out("Usage:");
         out("  varlatch browser list [--json]");
         out("  varlatch browser open (--server <url> | --default | --system) (<url> | --url-stdin) [--json]");
@@ -79,6 +99,8 @@ async function main() {
       return 0;
     case "browser":
       return browser();
+    case "session":
+      return session();
     case "status": {
       if (set("FAKE_NO_STATUS")) {
         err("Usage: varlatch <command> [options]");
@@ -153,6 +175,126 @@ async function main() {
   out(`Logged in to ${server || "https://vl.example.com"} (server 0.15.1, API v1).`);
   if (set("FAKE_REVOKE_FAIL")) err("varlatch: previous credential not revoked (network error); it may remain live.");
   return 0;
+}
+
+// `varlatch session`, as the Go CLI answers it (ADR-0074): one JSON document
+// at the end, and the exit status that tells the outcomes apart.
+async function session() {
+  if (set("FAKE_NO_SESSION")) {
+    err("varlatch: unknown command session");
+    return 64;
+  }
+  const page = `${server || "https://vl.example.com"}/me/renewals/rr_test`;
+  const renewal = (outcome, code, extra = {}) => {
+    out(json({
+      server: server || "https://vl.example.com",
+      outcome,
+      requestId: "rr_test",
+      url: page,
+      expiresAt: null,
+      credentialExpiresAt: null,
+      rule: null,
+      retryAfter: null,
+      message: `The renewal request ended: ${outcome}.`,
+      ...extra,
+    }));
+    return code;
+  };
+  if (args[1] === "renew") {
+    if (args.includes("--cancel")) {
+      switch (vars.FAKE_CANCEL || "cancelled") {
+        case "approved":
+          return renewal("approved", 0);
+        case "none":
+          return renewal("none", 1, { requestId: null, url: null });
+      }
+      return renewal("cancelled", 81);
+    }
+    await sleep(Number(vars.FAKE_RENEW_SLEEP || 0));
+    switch (vars.FAKE_RENEW || "approve") {
+      case "deny":
+        return renewal("denied", 77);
+      case "expire":
+        return renewal("expired", 80);
+      case "refuse":
+        return renewal("refused", 79, { rule: vars.FAKE_RULE || "cooldown", retryAfter: vars.FAKE_RETRY_AFTER || null });
+      case "pending":
+        return renewal("pending", 75);
+      case "unreachable":
+        return renewal("unreachable", 69);
+      case "lapsed":
+      case "chain-ended":
+      case "sign-in-again":
+        return renewal(vars.FAKE_RENEW, 79);
+      case "not-enrolled":
+        return renewal("not-enrolled", 79, { requestId: null, url: null });
+      case "crash":
+        err("varlatch: something unexpected");
+        err("  at a detail line");
+        err("varlatch session renew: the journal is unreadable");
+        return 3;
+      case "hang":
+        await sleep(600);
+        return 75;
+    }
+    return renewal("approved", 0, { credentialExpiresAt: "2099-01-01T12:00:00Z" });
+  }
+  if (args[1] === "remote-renewal" && args[2] === "enable") {
+    const confirm = `${server || "https://vl.example.com"}/me/renewal-enrollments/re_test`;
+    const enrollment = (status, code, extra = {}) => {
+      out(json({ server: server || "https://vl.example.com", status, url: null, expiresAt: null, rule: null,
+                 message: `Enrollment: ${status}.`, ...extra }));
+      return code;
+    };
+    const mode = vars.FAKE_ENABLE || "confirm";
+    switch (mode) {
+      case "token-entry":
+      case "oidc-entry":
+      case "no-sign-in-method":
+      case "chain-end-pending":
+        return enrollment(mode, 79);
+      case "blocked":
+        return enrollment("refused", 79, { rule: "blocked" });
+      case "too-old":
+        return enrollment("refused", 79, { message: "The server refused to enroll this machine (the server does not support remote renewal: it is older than this CLI)." });
+      case "already-enrolled":
+        return enrollment("already-enrolled", 0, { message: "this machine is already enrolled for remote renewal on this server" });
+      case "agent-run":
+        err("varlatch session: not inside agent-safe run r1: a session's remote renewal is the person's, at this machine. Nothing was read or sent.");
+        return 78;
+    }
+    if (args.includes("--no-wait")) {
+      return enrollment("pending", 0, { url: confirm, expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() });
+    }
+    if (mode === "hang") {
+      await sleep(600);
+      return 75;
+    }
+    if (mode === "expire") return enrollment("expired", 80);
+    return enrollment("confirmed", 0);
+  }
+  if (args[1] === "remote-renewal" && args[2] === "disable") {
+    const rc = Number(vars.FAKE_DISABLE_RC || 0);
+    if (rc === 69) {
+      err(`${server} cannot be reached (connection refused); remote renewal is unchanged.`);
+      return 69;
+    }
+    if (rc !== 0) {
+      err(`Remote renewal could not be turned off for ${server} (FORBIDDEN).`);
+      return rc;
+    }
+    out(`Remote renewal is off for this machine's session on ${server}; pending requests are closed.`);
+    return 0;
+  }
+  if (args[1] === "cleanup") {
+    const rc = Number(vars.FAKE_CLEANUP_RC || 0);
+    const answer = vars.FAKE_CLEANUP_ANSWER;
+    out(json({ servers: answer ? [{ server: "https://vl.example.com", chainEnds: [{ answer, liveUntil: null }], renewal: null }] : [] }));
+    if (rc !== 0) err("varlatch: the remote renewal chain could not be ended yet.");
+    return rc;
+  }
+  err("varlatch session: unknown subcommand");
+  return 64;
 }
 
 // `varlatch browser`, as the Go CLI answers it, with the choices in files.
