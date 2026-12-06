@@ -19,6 +19,7 @@
 //
 //   FAKE_VERSION      what --version reports (default 0.15.1)
 //   FAKE_NO_STATUS    set: act like a CLI from before `status`
+//   FAKE_STATUS_SLEEP seconds offline `status` waits before printing (default 0)
 //   FAKE_LOGIN_SLEEP  seconds a browser sign-in waits (default 0)
 //   FAKE_LOGIN_RC     its exit status (default 0)
 //   FAKE_REVOKE_FAIL  set: a sign-in reports that the old credential stayed
@@ -116,8 +117,12 @@ async function main() {
         err("Usage: varlatch <command> [options]");
         return 64;
       }
-      const probe = args[1] === "--probe" ? read("probe.json") : null;
-      process.stdout.write(probe ?? read("status.json") ?? '{"version":1,"servers":[],"repo":null}\n');
+      const isProbe = args[1] === "--probe";
+      const output = (isProbe ? read("probe.json") : null) ?? read("status.json") ?? '{"version":1,"servers":[],"repo":null}\n';
+      if (!isProbe && Number(vars.FAKE_STATUS_SLEEP || 0) > 0) {
+        await sleep(Number(vars.FAKE_STATUS_SLEEP));
+      }
+      process.stdout.write(output);
       return 0;
     }
     case "logout":

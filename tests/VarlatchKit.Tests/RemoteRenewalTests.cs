@@ -1086,13 +1086,13 @@ public class RemoteRenewalControllerTests
 
         await disabling;
 
-        // Still before expiry (+9m50s): final pre-expiry attempt is ACTUALLY made now.
-        now = expiresAt - TimeSpan.FromSeconds(10);
+        // Still before expiry (+9m58s): final pre-expiry attempt is ACTUALLY made now.
+        now = expiresAt - TimeSpan.FromSeconds(2);
         controller.Tick();
         await Until(() => Whoamis.Count == 4 && !controller.IsResuming(Url));
 
-        // Another tick before expiry (+9m55s): already made, must not run a 5th time.
-        now = expiresAt - TimeSpan.FromSeconds(5);
+        // Another tick before expiry (+9m59s): already made, must not run a 5th time.
+        now = expiresAt - TimeSpan.FromSeconds(1);
         controller.Tick();
         Assert.Equal(4, Whoamis.Count);
 
@@ -1203,5 +1203,188 @@ public class RemoteRenewalControllerTests
         await Until(() => !controller.IsResuming(Url) && !controller.IsRunning(Url) && Renews.Count == 2);
         Assert.False(controller.IsResuming(Url));
         Assert.Equal(2, Renews.Count);
+    }
+
+    [Fact]
+    public async Task DisableEnableAndCleanUpStopRunningWaitChildFirst()
+    {
+        // 1. Disable stops a hanging --wait child before running remote-renewal disable.
+        fake.Set(new() { ["FAKE_RENEW"] = "hang" });
+        var (controller, seen) = await Controller();
+        controller.Evaluate([Expiring()], readStartedAt: now);
+        await Until(() => controller.IsRunning(Url) && Renews.Count == 1);
+
+        var disableTask = controller.SetEnrolledAsync(Url, false);
+        var finished = await Task.WhenAny(disableTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(disableTask, finished);
+        await disableTask;
+        Assert.False(controller.IsRunning(Url));
+        Assert.Empty(seen.Finished);
+        Assert.Contains($"cli session remote-renewal disable --server {Url}", fake.Calls);
+
+        // 2. Enable stops a hanging --wait child before running remote-renewal enable.
+        fake.Set(new() { ["FAKE_RENEW"] = "hang", ["FAKE_ENABLE"] = "disabled" });
+        controller.AskOnPhone(Expiring(State(lastOutcome: "denied")));
+        await Until(() => controller.IsRunning(Url) && Renews.Count == 2);
+
+        var enableTask = controller.SetEnrolledAsync(Url, true);
+        finished = await Task.WhenAny(enableTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(enableTask, finished);
+        await enableTask;
+        Assert.False(controller.IsRunning(Url));
+        Assert.Empty(seen.Finished);
+        Assert.Contains($"cli session remote-renewal enable --server {Url} --no-wait --json", fake.Calls);
+
+        // 3. CleanUpAsync stops a hanging --wait child before running session cleanup.
+        fake.Set(new() { ["FAKE_RENEW"] = "hang" });
+        controller.AskOnPhone(Expiring(State(lastOutcome: "denied")));
+        await Until(() => controller.IsRunning(Url) && Renews.Count == 3);
+
+        var cleanupTask = controller.CleanUpAsync();
+        finished = await Task.WhenAny(cleanupTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(cleanupTask, finished);
+        await cleanupTask;
+        Assert.False(controller.IsRunning(Url));
+        Assert.Empty(seen.Finished);
+        Assert.Contains("cli session cleanup --json", fake.Calls);
+    }
+
+    [Fact]
+    public async Task WaitEnding75With10SecondsLeftSchedulesWhoamiBeforeExpiry()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "pending", ["FAKE_REQUEST_ID"] = "rr_10s" });
+        var (controller, _) = await Controller();
+        var expiresAt = now.AddSeconds(10);
+        var pending = PendingJson("rr_10s", now.AddMinutes(-9), expiresAt);
+        var server = Expiring(State(pending: pending));
+
+        controller.Evaluate([server], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Single(Renews);
+        Assert.Empty(Whoamis);
+
+        // Evaluate sees pending with 10s left -> scheduled at min(now+60s, expiresAt-5s) = now+5s.
+        controller.Evaluate([server], readStartedAt: now);
+        Assert.Empty(Whoamis);
+
+        now = now.AddSeconds(4);
+        controller.Tick();
+        Assert.Empty(Whoamis);
+
+        now = now.AddSeconds(1); // expiresAt - 5s: final pre-expiry whoami MUST run.
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.Single(Renews);
+
+        // Already made before expiry: no second whoami.
+        now = now.AddSeconds(3);
+        controller.Tick();
+        Assert.Single(Whoamis);
+    }
+
+    [Fact]
+    public async Task FailedCancel69DoesNotPushFinalPreExpiryCheckPastExpiry()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_c69" });
+        var (controller, _) = await Controller();
+        var expiresAt = now.AddMinutes(10);
+        var pending = PendingJson("rr_c69", now, expiresAt);
+        var server = Expiring(State(pending: pending));
+
+        controller.Evaluate([server], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // 3 whoamis at +1m, +3m, +7m -> final pre-expiry scheduled at expiresAt - 5s (+9m55s).
+        now = now.AddMinutes(1);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        now = now.AddMinutes(2);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 2 && !controller.IsResuming(Url));
+        now = now.AddMinutes(4);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 3 && !controller.IsResuming(Url));
+
+        // At +9m30s (30s before expiry), Cancel fails with 69 (unreachable).
+        // It must NOT push the scheduled final check 60s out past expiry.
+        fake.Set(new() { ["FAKE_CANCEL"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_c69" });
+        now = expiresAt - TimeSpan.FromSeconds(30);
+        await controller.CancelAsync(Url);
+
+        // At expiresAt - 5s, the final pre-expiry whoami still fires.
+        now = expiresAt - RemoteRenewalController.PreExpiryLead;
+        controller.Tick();
+        await Until(() => Whoamis.Count == 4 && !controller.IsResuming(Url));
+    }
+
+    [Fact]
+    public async Task ReplacementPendingRequestDoesNotInheritPreviousRequests69Explanation()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_a" });
+        var (controller, _) = await Controller();
+        var pendingA = PendingJson("rr_a", now.AddSeconds(-10), now.AddMinutes(10));
+        controller.Evaluate([Expiring(State(pending: pendingA))], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // Row for A shows A's 69 explanation and A's link.
+        var rowA = controller.Row(Expiring(State(pending: pendingA)), now);
+        Assert.False(rowA.Waiting);
+        Assert.Equal("The server cannot be reached; the request is kept", rowA.OutcomeText);
+        Assert.Equal($"{Url}/me/renewals/rr_a", rowA.WaitingUrl);
+
+        // Another CLI cancels A and creates replacement request B (even with requestedAt <= now).
+        var pendingB = PendingJson("rr_b", now.AddSeconds(-1), now.AddMinutes(10));
+        var serverB = Expiring(State(pending: pendingB));
+        var rowB = controller.Row(serverB, now);
+        Assert.True(rowB.Waiting);
+        Assert.Equal($"{Url}/me/renewals/rr_b", rowB.WaitingUrl);
+        Assert.Null(rowB.OutcomeText);
+
+        // Evaluate prunes A's 69 explanation and does not run whoami for B.
+        controller.Evaluate([serverB], readStartedAt: now);
+        Assert.Null(controller.LastResult(serverB));
+        now = now.AddMinutes(2);
+        controller.Tick();
+        Assert.Empty(Whoamis);
+    }
+
+    [Fact]
+    public async Task DelayedOfflineRefreshAfterVerifyDoesNotPruneNewProbe()
+    {
+        var oldStatus = FakeCli.Status(FakeCli.Server(Url, expiresIn: 1, expiring: true, credentialId: "crd_old"));
+        var newServerJson = $"{{\"server\":\"{Url}\",\"name\":null,\"issuedAt\":\"2026-12-05T10:00:00.000Z\"," +
+                            $"\"expiresAt\":\"2099-01-01T12:00:00.000Z\",\"credentialId\":\"crd_new\"," +
+                            $"\"expired\":false,\"expiring\":false,\"probe\":{{\"state\":\"valid\",\"detail\":null}}}}";
+        var probeStatus = FakeCli.Status(newServerJson);
+        var newStatus = FakeCli.Status(FakeCli.Server(Url, expiresIn: 10, expiring: false, credentialId: "crd_new"));
+
+        fake.SetStatus(oldStatus);
+        fake.SetProbe(probeStatus);
+        fake.Set(new() { ["FAKE_STATUS_SLEEP"] = "1" });
+        var store = new SessionStore(new Preferences(cliPath: FakeCli.ScriptPath), fake.System(), clock: () => now);
+
+        // Start a delayed offline refresh that snapshots crd_old.
+        var delayedRefresh = store.RefreshAsync();
+        await Until(() => fake.Calls.Contains("cli status --json"));
+
+        // Verify runs while the offline refresh is in flight, installs & probes crd_new, and finishes first.
+        now = now.AddMilliseconds(50);
+        await store.VerifyAsync();
+        Assert.Single(store.AllServers);
+        Assert.Equal("crd_new", store.AllServers[0].CredentialId);
+        Assert.Equal(ProbeState.Valid, store.ProbeFor(store.AllServers[0])?.State);
+
+        // Now the delayed offline refresh finishes with crd_old: MUST be dropped so crd_new and its probe stay intact.
+        await delayedRefresh;
+        Assert.Equal("crd_new", store.AllServers[0].CredentialId);
+        Assert.Equal(ProbeState.Valid, store.ProbeFor(store.AllServers[0])?.State);
+
+        // A later refresh reads crd_new and keeps the Verify probe result.
+        fake.SetStatus(newStatus);
+        fake.Set(new());
+        now = now.AddSeconds(2);
+        await store.RefreshAsync();
+        Assert.Equal("crd_new", store.AllServers[0].CredentialId);
+        Assert.Equal(ProbeState.Valid, store.ProbeFor(store.AllServers[0])?.State);
     }
 }

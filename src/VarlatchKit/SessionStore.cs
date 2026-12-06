@@ -59,6 +59,8 @@ public sealed class SessionStore : ObservableObject
     private Timer? timer;
     private bool reading;
     private bool readQueued;
+    private long nextReadSequence;
+    private long appliedReadSequence;
 
     private IReadOnlyList<ServerStatus> allServers = [];
     private CliState cliState = new CliState.Unknown();
@@ -232,9 +234,10 @@ public sealed class SessionStore : ObservableObject
             LastRead = clock();
             return;
         }
+        var seq = Interlocked.Increment(ref nextReadSequence);
         var started = clock();
         var result = await cli.RunAsync(["status", "--json"], StatusTimeout);
-        LastReadStarted = started;
+        if (!TryClaimRead(seq, started)) return;
         LastRead = clock();
         if (!result.Succeeded)
         {
@@ -249,6 +252,23 @@ public sealed class SessionStore : ObservableObject
             return;
         }
         Apply(document);
+    }
+
+    /// <summary>
+    /// Drops a status or probe result that started before a newer applied read
+    /// (for example, an offline <c>status --json</c> that snapshotted an old
+    /// credential while <c>Verify</c> installed and probed the renewed one).
+    /// </summary>
+    private bool TryClaimRead(long seq, DateTimeOffset started)
+    {
+        lock (gate)
+        {
+            if (seq < appliedReadSequence || (LastReadStarted is { } prev && started < prev))
+                return false;
+            appliedReadSequence = seq;
+            LastReadStarted = started;
+            return true;
+        }
     }
 
     private void Apply(StatusDocument document)
@@ -303,6 +323,7 @@ public sealed class SessionStore : ObservableObject
         if (ResolveCli() is not { } cli) return;
         Verifying = true;
         VerifyError = null;
+        var seq = Interlocked.Increment(ref nextReadSequence);
         var started = clock();
         var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
         Verifying = false;
@@ -317,13 +338,13 @@ public sealed class SessionStore : ObservableObject
             VerifyError = "Verify failed: unreadable output from the CLI.";
             return;
         }
+        if (!TryClaimRead(seq, started)) return;
         // The probe may have filled in missing expiry details, so the
         // document replaces the last read.
         var found = new Dictionary<string, ProbeResult>();
         foreach (var s in document.Servers)
             if (s.Probe is { } p && !found.ContainsKey(s.Server)) found[s.Server] = new ProbeResult(p, s.CredentialId);
         Probes = found;
-        LastReadStarted = started;
         Apply(document);
     }
 

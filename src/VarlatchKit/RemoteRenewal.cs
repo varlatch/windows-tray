@@ -346,7 +346,7 @@ public sealed class RemoteRenewalController : ObservableObject
     /// <summary>Upper bound for <c>whoami</c> resume checks when <c>pending.expiresAt</c> is missing.</summary>
     public static readonly TimeSpan ResumeMaxWindow = TimeSpan.FromMinutes(15);
     /// <summary>How far before <c>pending.expiresAt</c> a final pre-expiry <c>whoami</c> check runs when backoff would overshoot expiry.</summary>
-    public static readonly TimeSpan PreExpiryLead = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan PreExpiryLead = TimeSpan.FromSeconds(5);
 
     private readonly Func<CliInvocation?> cli;
     private readonly Func<DateTimeOffset> clock;
@@ -390,7 +390,8 @@ public sealed class RemoteRenewalController : ObservableObject
         DateTimeOffset firstSeenAt,
         DateTimeOffset nextAt,
         TimeSpan delay,
-        bool nextIsFinalPreExpiry)
+        bool nextIsFinalPreExpiry,
+        DateTimeOffset? expiresAt)
     {
         public string? CredentialId { get; } = credentialId;
         public string RequestId { get; } = requestId;
@@ -400,6 +401,7 @@ public sealed class RemoteRenewalController : ObservableObject
         public TimeSpan Delay { get; set; } = delay;
         public bool NextIsFinalPreExpiry { get; set; } = nextIsFinalPreExpiry;
         public bool FinalPreExpiryMade { get; set; }
+        public DateTimeOffset? ExpiresAt { get; set; } = expiresAt;
     }
 
     private sealed class ResumeRun(CliProcess process)
@@ -577,7 +579,7 @@ public sealed class RemoteRenewalController : ObservableObject
 
         foreach (var server in shown)
         {
-            if (IsRunning(server.Server)) continue;
+            if (IsActionInFlight(server.Server)) continue;
             var state = server.RemoteRenewal;
             if (startup && state.Pending is not null && !state.Disabled && !HasPendingResult(server))
                 Start(server, automatic: true);
@@ -585,6 +587,14 @@ public sealed class RemoteRenewalController : ObservableObject
                 Start(server, automatic: true);
         }
         ReconcileResumes(shown, now, readAt);
+    }
+
+    private bool IsActionInFlight(string server)
+    {
+        lock (gate)
+            return running.ContainsKey(server) || cancelling.Contains(server)
+                   || toggling.ContainsKey(server) || cleaningUp
+                   || isServerBusy?.Invoke(server) == true;
     }
 
     /// <summary>
@@ -613,6 +623,14 @@ public sealed class RemoteRenewalController : ObservableObject
     private static bool IsNewerPending(PendingRenewal pending, RecordedResult entry, DateTimeOffset readAt)
     {
         if (pending.RequestedAt is { } requestedAt && requestedAt > entry.FinishedAt) return true;
+        // A 69/75 (or any) explanation belongs to its own request id: never
+        // show it on a row whose pending request id differs.
+        var pendingId = RequestIdFromUrl(pending.Url);
+        if (pendingId is not null && entry.RequestId is not null
+            && !string.Equals(pendingId, entry.RequestId, StringComparison.Ordinal))
+        {
+            return true;
+        }
         if (IsPendingResult(entry.Result)) return false;
         if (readAt > entry.FinishedAt) return true;
         if (pending.Url is { Length: > 0 } pendingUrl)
@@ -644,6 +662,20 @@ public sealed class RemoteRenewalController : ObservableObject
     {
         var doubled = TimeSpan.FromTicks(delay.Ticks * 2);
         return doubled > ResumeMaxInterval ? ResumeMaxInterval : doubled;
+    }
+
+    /// <summary>
+    /// Schedules the next <c>whoami</c> at <c>min(candidate, expiresAt - 5s)</c>
+    /// so backoff or a failed action never pushes the last check past expiry.
+    /// </summary>
+    private static (DateTimeOffset NextAt, bool IsFinalPreExpiry) ClampToExpiry(DateTimeOffset candidate, DateTimeOffset? expiresAt)
+    {
+        if (expiresAt is { } exp)
+        {
+            var lastChance = exp - PreExpiryLead;
+            if (candidate >= lastChance) return (lastChance, true);
+        }
+        return (candidate, false);
     }
 
     /// <summary>
@@ -700,41 +732,29 @@ public sealed class RemoteRenewalController : ObservableObject
                     || rs.CredentialId != server.CredentialId
                     || !string.Equals(rs.RequestId, requestId, StringComparison.Ordinal))
                 {
-                    DateTimeOffset initialNextAt;
+                    DateTimeOffset candidate;
                     TimeSpan initialDelay;
                     if (hasPendingResult)
                     {
-                        initialNextAt = entry!.FinishedAt + ResumeInterval;
+                        candidate = entry!.FinishedAt + ResumeInterval;
                         initialDelay = DoubleCapped(ResumeInterval);
                     }
                     else
                     {
-                        initialNextAt = now;
+                        candidate = now;
                         initialDelay = ResumeInterval;
                     }
-                    var nextIsFinal = false;
-                    if (pending.ExpiresAt is { } exp && initialNextAt >= exp)
-                    {
-                        var finalAt = exp - PreExpiryLead;
-                        if (finalAt > now)
-                        {
-                            initialNextAt = finalAt;
-                            nextIsFinal = true;
-                        }
-                        else if (initialNextAt > now)
-                        {
-                            initialNextAt = exp;
-                        }
-                    }
-                    rs = new ResumeState(server.CredentialId, requestId, readAt, now, initialNextAt, initialDelay, nextIsFinal);
+                    var (initialNextAt, nextIsFinal) = ClampToExpiry(candidate, pending.ExpiresAt);
+                    rs = new ResumeState(server.CredentialId, requestId, readAt, now, initialNextAt, initialDelay, nextIsFinal, pending.ExpiresAt);
                     resumeStates[address] = rs;
                 }
-                if (pending.ExpiresAt is { } expClamp && !rs.FinalPreExpiryMade && !rs.NextIsFinalPreExpiry && rs.NextAt >= expClamp)
+                rs.ExpiresAt = pending.ExpiresAt;
+                if (!rs.FinalPreExpiryMade && pending.ExpiresAt is { } expClamp)
                 {
-                    var finalAt = expClamp - PreExpiryLead;
-                    if (finalAt > now)
+                    var lastChance = expClamp - PreExpiryLead;
+                    if (rs.NextAt > lastChance)
                     {
-                        rs.NextAt = finalAt;
+                        rs.NextAt = lastChance;
                         rs.NextIsFinalPreExpiry = true;
                     }
                 }
@@ -791,25 +811,10 @@ public sealed class RemoteRenewalController : ObservableObject
                     }
                     else
                     {
-                        var nextAt = finishedAt + state.Delay;
+                        var (nextAt, isFinal) = ClampToExpiry(finishedAt + state.Delay, expiresAt ?? state.ExpiresAt);
                         state.Delay = DoubleCapped(state.Delay);
-                        if (expiresAt is { } exp && nextAt >= exp)
-                        {
-                            var finalAt = exp - PreExpiryLead;
-                            if (finalAt > finishedAt)
-                            {
-                                state.NextAt = finalAt;
-                                state.NextIsFinalPreExpiry = true;
-                            }
-                            else
-                            {
-                                state.NextAt = exp;
-                            }
-                        }
-                        else
-                        {
-                            state.NextAt = nextAt;
-                        }
+                        state.NextAt = nextAt;
+                        state.NextIsFinalPreExpiry = isFinal;
                     }
                 }
             }
@@ -860,7 +865,9 @@ public sealed class RemoteRenewalController : ObservableObject
         if (!due) return false;
         lock (gate)
         {
-            if (cancelling.Contains(server.Server)) return false;
+            if (cancelling.Contains(server.Server) || toggling.ContainsKey(server.Server) || cleaningUp
+                || isServerBusy?.Invoke(server.Server) == true)
+                return false;
             return !(autoTried.TryGetValue(server.Server, out var tried) && tried.CredentialId == server.CredentialId
                      && now - tried.At < RetryDelay);
         }
@@ -896,7 +903,9 @@ public sealed class RemoteRenewalController : ObservableObject
         ResumeRun? activeResume = null;
         lock (gate)
         {
-            if (running.ContainsKey(address)) return;
+            if (running.ContainsKey(address) || cancelling.Contains(address)
+                || toggling.ContainsKey(address) || cleaningUp)
+                return;
             running[address] = run;
             results.Remove(address);
             if (resuming.Remove(address, out activeResume)) activeResume.Stopped = true;
@@ -971,10 +980,21 @@ public sealed class RemoteRenewalController : ObservableObject
         results[server] = recorded;
         if (IsPendingResult(result) && resumeStates.TryGetValue(server, out var rs)
             && rs.CredentialId == credentialId
-            && (requestId is null || string.Equals(rs.RequestId, requestId, StringComparison.Ordinal)))
+            && (requestId is null || string.Equals(rs.RequestId, requestId, StringComparison.Ordinal))
+            && !rs.FinalPreExpiryMade)
         {
-            var earliest = finishedAt + ResumeInterval;
-            if (rs.NextAt < earliest) rs.NextAt = earliest;
+            var exp = pending?.ExpiresAt ?? rs.ExpiresAt;
+            var (earliest, isFinal) = ClampToExpiry(finishedAt + ResumeInterval, exp);
+            if (earliest > rs.NextAt)
+            {
+                rs.NextAt = earliest;
+                if (isFinal) rs.NextIsFinalPreExpiry = true;
+            }
+            else if (exp is { } e && rs.NextAt > e - PreExpiryLead)
+            {
+                rs.NextAt = e - PreExpiryLead;
+                rs.NextIsFinalPreExpiry = true;
+            }
         }
     }
 
@@ -1077,12 +1097,15 @@ public sealed class RemoteRenewalController : ObservableObject
     public async Task SetEnrolledAsync(string server, bool on)
     {
         if (!Capabilities.Enroll) return;
+        Run? activeWait;
         ResumeRun? activeResume;
         lock (gate)
         {
             if (toggling.ContainsKey(server)) return;
             toggling[server] = on ? Toggle.Enabling : Toggle.Disabling;
             toggleMessages.Remove(server);
+            running.TryGetValue(server, out activeWait);
+            if (activeWait is not null) activeWait.Stopped = true;
             if (resuming.Remove(server, out activeResume)) activeResume.Stopped = true;
         }
         Announce(nameof(Toggling));
@@ -1091,6 +1114,17 @@ public sealed class RemoteRenewalController : ObservableObject
             activeResume.Process.Terminate();
             await activeResume.Process.WaitAsync();
             Announce(nameof(Resuming));
+        }
+        if (activeWait is not null)
+        {
+            activeWait.Process.Terminate();
+            await activeWait.Process.WaitAsync();
+            lock (gate)
+            {
+                if (running.TryGetValue(server, out var current) && ReferenceEquals(current, activeWait))
+                    running.Remove(server);
+            }
+            Announce(nameof(Running));
         }
         var credentialId = CredentialOf(server);
         string? message = null;
@@ -1205,6 +1239,7 @@ public sealed class RemoteRenewalController : ObservableObject
     public async Task CleanUpAsync()
     {
         if (!Capabilities.Cleanup) return;
+        List<Run> activeWaits;
         List<ResumeRun> activeResumes;
         lock (gate)
         {
@@ -1212,6 +1247,9 @@ public sealed class RemoteRenewalController : ObservableObject
             cleaningUp = true;
             cleanupMessage = null;
             cleanupMessages.Clear();
+            activeWaits = [.. running.Values];
+            foreach (var w in activeWaits) w.Stopped = true;
+            running.Clear();
             activeResumes = [.. resuming.Values];
             foreach (var r in activeResumes) r.Stopped = true;
             resuming.Clear();
@@ -1222,6 +1260,12 @@ public sealed class RemoteRenewalController : ObservableObject
             foreach (var r in activeResumes) r.Process.Terminate();
             await Task.WhenAll(activeResumes.Select(r => r.Process.WaitAsync()));
             Announce(nameof(Resuming));
+        }
+        if (activeWaits.Count > 0)
+        {
+            foreach (var w in activeWaits) w.Process.Terminate();
+            await Task.WhenAll(activeWaits.Select(w => w.Process.WaitAsync()));
+            Announce(nameof(Running));
         }
         string? message = null;
         if (cli() is not { } invocation)
