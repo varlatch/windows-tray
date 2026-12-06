@@ -17,6 +17,7 @@ internal sealed class AppController
 
     private DispatcherQueue dispatcher = null!;
     private DispatcherQueueTimer? releaseTimer;
+    private DispatcherQueueTimer? resumeTimer;
     private FileSystemWatcher? settingsWatcher;
     private bool quitting;
 
@@ -57,8 +58,9 @@ internal sealed class AppController
         // Written out once, so the file shows every setting there is.
         Settings.Save(preferences);
 
-        Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory);
-        SignIn = new SignInController(() => Store.ResolveCli());
+        Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory,
+                                 acquireAllServers: servers => Renewal.AcquireAllServersAsync(servers));
+        SignIn = new SignInController(() => Store.ResolveCli(), server => Renewal.AcquireServerAsync(server));
         Browser = new BrowserController(() => Store.ResolveCli(), OpenWithWindows, AppPaths.StateDirectory);
         Renewal = new RemoteRenewalController(() => Store.ResolveCli());
         Panel = new PanelWindow(this);
@@ -105,7 +107,7 @@ internal sealed class AppController
         Store.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(SessionStore.CliVersion)) _ = Renewal.CheckCapabilityAsync(Store.CliVersion);
-            else if (e.PropertyName == nameof(SessionStore.AllServers)) Renewal.Evaluate(Store.Servers);
+            else if (e.PropertyName == nameof(SessionStore.AllServers)) Renewal.Evaluate(Store.Servers, Store.LastReadStarted);
         };
         IReadOnlyList<string> browserServers = [];
         Store.PropertyChanged += (_, e) =>
@@ -147,6 +149,13 @@ internal sealed class AppController
         releaseTimer.Tick += (_, _) => CheckReleases(ReleaseRules.BackgroundMaxAge);
         releaseTimer.Start();
         After(TimeSpan.FromSeconds(3), () => CheckReleases(ReleaseRules.BackgroundMaxAge));
+
+        // Level-triggered tick for bounded `whoami` resume checks while a
+        // remote renewal request stays pending.
+        resumeTimer = dispatcher.CreateTimer();
+        resumeTimer.Interval = TimeSpan.FromSeconds(15);
+        resumeTimer.Tick += (_, _) => Renewal.Tick();
+        resumeTimer.Start();
 
         WatchSettings();
         DebugHooks.Install(this);
@@ -391,7 +400,8 @@ internal sealed class AppController
     public void SignInTo(string server)
     {
         // The link again, in the browser chosen for the server that sign-in is for.
-        if (SignIn.SignIn(server, Store.Preferences.TtlArguments) is { } link && SignIn.State is SignInState.Browser pending)
+        var link = SignIn.SignIn(server, Store.Preferences.TtlArguments);
+        if (link is not null && SignIn.State is SignInState.Browser pending)
             OpenLink(link, new OpenTarget.Server(pending.Server));
     }
 
@@ -415,8 +425,7 @@ internal sealed class AppController
     /// </summary>
     public void SignInFromAnotherDevice(string server)
     {
-        if (!DeviceSignIn) return;
-        _ = SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
+        if (DeviceSignIn) _ = SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
     }
 
     public void CancelSignIn() => SignIn.Cancel();
@@ -429,7 +438,12 @@ internal sealed class AppController
 
         async Task Run()
         {
-            var (succeeded, message) = await Store.LogoutAsync(server);
+            bool succeeded;
+            string message;
+            using (await Renewal.AcquireServerAsync(server))
+            {
+                (succeeded, message) = await Store.LogoutAsync(server);
+            }
             LoggingOut.Remove(server);
             Announce();
             Notifier.PostLogout(server, message, succeeded);
@@ -536,6 +550,7 @@ internal sealed class AppController
         Renewal?.StopAll();
         Store?.Stop();
         releaseTimer?.Stop();
+        resumeTimer?.Stop();
         settingsWatcher?.Dispose();
         Panel?.Close();
         settingsWindow?.Close();

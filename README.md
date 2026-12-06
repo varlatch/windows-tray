@@ -203,12 +203,16 @@ machine's own key.
   server is reachable" and **Clean up now**, which runs
   `varlatch session cleanup`.
 
-Turning it off keeps the machine's key (the CLI needs it to finish or end
-what is under way), so `varlatch status --json` still says the session is
-enrolled; the switch shows **off** for that session for as long as the app
-runs. With a CLI without these commands none of this shows, and quitting
-the app ends a request's wait but never the request: the next CLI command
-that reaches the server finishes it.
+Turning it off records `disabled` for that session in `varlatch status --json`
+(keeping the machine's key so the CLI can still finish or end what is under
+way): the switch stays **off**, the row notes "Turned off for this session.
+Sign in again to turn it on." next to **Renew** / **Log in**, and signing in
+again lets you turn it on for the new session. While a request remains pending
+after an unreachable or still-pending wait (or on a disabled session), the row
+keeps the request link and **Cancel**, and the app runs bounded `varlatch whoami`
+checks to settle it without starting a new request. With a CLI without these
+commands none of this shows, and quitting the app ends a request's wait but
+never the request: the next CLI command that reaches the server finishes it.
 
 ## Updates
 

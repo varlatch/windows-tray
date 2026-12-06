@@ -53,12 +53,15 @@ public sealed class SessionStore : ObservableObject
     private readonly SystemContext system;
     private readonly string? memoryPath;
     private readonly Func<DateTimeOffset> clock;
+    private readonly Func<IReadOnlyList<string>, Task<IDisposable>>? acquireAllServers;
     private readonly ExpiryTracker tracker = new();
     private readonly object gate = new();
     private SynchronizationContext? context;
     private Timer? timer;
     private bool reading;
     private bool readQueued;
+    private long nextReadSequence;
+    private long appliedReadSequence;
 
     private IReadOnlyList<ServerStatus> allServers = [];
     private CliState cliState = new CliState.Unknown();
@@ -70,17 +73,20 @@ public sealed class SessionStore : ObservableObject
     private ServerMemory memory;
     private bool verifying;
     private string? verifyError;
-    private IReadOnlyDictionary<string, ProbeResult> probes = new Dictionary<string, ProbeResult>();
+    private IReadOnlyDictionary<ProbeKey, ProbeResult> probes = new Dictionary<ProbeKey, ProbeResult>();
 
-    public sealed record ProbeResult(Probe Probe, string? CredentialId);
+    public readonly record struct ProbeKey(string Server, string? CredentialId);
+    public sealed record ProbeResult(Probe Probe, string? CredentialId, DateTimeOffset VerifiedAt);
 
     /// <param name="stateDirectory">Where to keep the servers seen before; null keeps them in memory only.</param>
     public SessionStore(Preferences preferences, SystemContext system, string? stateDirectory = null,
-                        Func<DateTimeOffset>? clock = null)
+                        Func<DateTimeOffset>? clock = null,
+                        Func<IReadOnlyList<string>, Task<IDisposable>>? acquireAllServers = null)
     {
         this.preferences = preferences;
         this.system = system;
         this.clock = clock ?? (() => DateTimeOffset.Now);
+        this.acquireAllServers = acquireAllServers;
         memoryPath = stateDirectory is null ? null : Path.Combine(stateDirectory, "servers.json");
         memory = memoryPath is null ? new ServerMemory() : ServerMemory.Load(memoryPath);
     }
@@ -105,6 +111,9 @@ public sealed class SessionStore : ObservableObject
 
     public DateTimeOffset? LastRead { get => lastRead; private set => Set(ref lastRead, value); }
 
+    /// <summary>When the <c>status --json</c> (or <c>--probe</c>) command that produced <see cref="AllServers"/> started.</summary>
+    public DateTimeOffset? LastReadStarted { get; private set; }
+
     public Preferences Preferences { get => preferences; private set => Set(ref preferences, value); }
 
     /// <summary>Servers seen before, so "Log in" has a target after a full logout.</summary>
@@ -114,8 +123,8 @@ public sealed class SessionStore : ObservableObject
 
     public string? VerifyError { get => verifyError; private set => Set(ref verifyError, value); }
 
-    /// <summary>The last <c>--probe</c> result per server, for as long as the same credential is stored.</summary>
-    public IReadOnlyDictionary<string, ProbeResult> Probes { get => probes; private set => Set(ref probes, value); }
+    /// <summary>The last <c>--probe</c> result per (server, credential), for as long as that credential matches the row.</summary>
+    public IReadOnlyDictionary<ProbeKey, ProbeResult> Probes { get => probes; private set => Set(ref probes, value); }
 
     /// <summary>The servers to show: localhost ones only with "show localhost" on.</summary>
     public IReadOnlyList<ServerStatus> Servers => Sessions.Visible(AllServers, Preferences.ShowLocalhost);
@@ -229,7 +238,10 @@ public sealed class SessionStore : ObservableObject
             LastRead = clock();
             return;
         }
+        var seq = Interlocked.Increment(ref nextReadSequence);
+        var started = clock();
         var result = await cli.RunAsync(["status", "--json"], StatusTimeout);
+        if (!TryClaimRead(seq, started)) return;
         LastRead = clock();
         if (!result.Succeeded)
         {
@@ -243,20 +255,55 @@ public sealed class SessionStore : ObservableObject
             CliState = new CliState.Unavailable("unreadable status output");
             return;
         }
-        Apply(document);
+        Apply(document, started);
     }
 
-    private void Apply(StatusDocument document)
+    /// <summary>
+    /// Drops a status or probe document that started before a newer applied read
+    /// (for example, an offline <c>status --json</c> that snapshotted an old
+    /// credential while <c>Verify</c> installed and probed the renewed one).
+    /// </summary>
+    private bool TryClaimRead(long seq, DateTimeOffset started)
+    {
+        lock (gate)
+        {
+            if (seq < appliedReadSequence || (LastReadStarted is { } prev && started < prev))
+                return false;
+            appliedReadSequence = seq;
+            LastReadStarted = started;
+            return true;
+        }
+    }
+
+    private void Apply(StatusDocument document, DateTimeOffset readStarted)
     {
         AllServers = document.Servers;
         CliState = new CliState.Ready();
         if (document.Servers.Count > 0) Remember(document.Servers.Select(s => s.Server));
-        // A probe result belongs to the credential it checked.
-        var kept = Probes
-            .Where(entry => document.Servers.Any(s => s.Server == entry.Key && s.CredentialId == entry.Value.CredentialId))
-            .ToDictionary(e => e.Key, e => e.Value);
+        var kept = PruneProbes(Probes, document.Servers, readStarted);
         if (kept.Count != Probes.Count) Probes = kept;
         EmitExpiryEvents();
+    }
+
+    /// <summary>
+    /// Keeps probe results that match a current (server, credential) row, plus
+    /// any probe that finished after <paramref name="readStarted"/> (so a newer
+    /// probe is not pruned by an earlier status snapshot, while stale probes for
+    /// replaced credentials are dropped).
+    /// </summary>
+    private static Dictionary<ProbeKey, ProbeResult> PruneProbes(
+        IReadOnlyDictionary<ProbeKey, ProbeResult> current,
+        IReadOnlyList<ServerStatus> servers,
+        DateTimeOffset? readStarted)
+    {
+        var kept = new Dictionary<ProbeKey, ProbeResult>();
+        foreach (var (key, value) in current)
+        {
+            var matchesRow = servers.Any(s => s.Server == key.Server && s.CredentialId == key.CredentialId);
+            if (matchesRow || (readStarted is { } rs && value.VerifiedAt > rs))
+                kept[key] = value;
+        }
+        return kept;
     }
 
     // Servers seen before
@@ -298,30 +345,61 @@ public sealed class SessionStore : ObservableObject
         if (ResolveCli() is not { } cli) return;
         Verifying = true;
         VerifyError = null;
-        var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
-        Verifying = false;
-        if (!result.Succeeded)
+        IDisposable? serverLease = null;
+        try
         {
-            var detail = result.LastErrorLines();
-            VerifyError = "Verify failed" + (detail.Length == 0 ? "." : ": " + detail);
-            return;
+            if (acquireAllServers is not null)
+                serverLease = await acquireAllServers(AllServers.Select(s => s.Server).ToList());
+            var seq = Interlocked.Increment(ref nextReadSequence);
+            var started = clock();
+            var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
+            Verifying = false;
+            if (!result.Succeeded)
+            {
+                var detail = result.LastErrorLines();
+                VerifyError = "Verify failed" + (detail.Length == 0 ? "." : ": " + detail);
+                return;
+            }
+            if (StatusDocument.Parse(result.Stdout) is not { } document)
+            {
+                VerifyError = "Verify failed: unreadable output from the CLI.";
+                return;
+            }
+            var verifiedAt = clock();
+            // Status-read sequencing never discards probe results: merge them into
+            // the (server, credential) map with their own timestamp first.
+            var merged = new Dictionary<ProbeKey, ProbeResult>(Probes);
+            foreach (var s in document.Servers)
+            {
+                if (s.Probe is not { } p) continue;
+                var key = new ProbeKey(s.Server, s.CredentialId);
+                if (!merged.TryGetValue(key, out var existing) || existing.VerifiedAt <= verifiedAt)
+                    merged[key] = new ProbeResult(p, s.CredentialId, verifiedAt);
+            }
+            if (TryClaimRead(seq, started))
+            {
+                // The probe may have filled in missing expiry details, so the
+                // document replaces the last read.
+                Probes = PruneProbes(merged, document.Servers, started);
+                Apply(document, started);
+            }
+            else
+            {
+                // A newer offline read already applied AllServers: keep any probe
+                // matching the current row (or newer than that read) and drop any
+                // probe for a credential that no longer matches.
+                Probes = PruneProbes(merged, AllServers, LastReadStarted);
+            }
         }
-        if (StatusDocument.Parse(result.Stdout) is not { } document)
+        finally
         {
-            VerifyError = "Verify failed: unreadable output from the CLI.";
-            return;
+            Verifying = false;
+            serverLease?.Dispose();
         }
-        // The probe may have filled in missing expiry details, so the
-        // document replaces the last read.
-        var found = new Dictionary<string, ProbeResult>();
-        foreach (var s in document.Servers)
-            if (s.Probe is { } p && !found.ContainsKey(s.Server)) found[s.Server] = new ProbeResult(p, s.CredentialId);
-        Probes = found;
-        Apply(document);
     }
 
     public Probe? ProbeFor(ServerStatus server) =>
-        Probes.TryGetValue(server.Server, out var result) && result.CredentialId == server.CredentialId
+        Probes.TryGetValue(new ProbeKey(server.Server, server.CredentialId), out var result)
             ? result.Probe
             : null;
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Remote renewal turned off stays off** (after Varlatch CLI `disabled`
+  state in `status --json`). The app now reads `remoteRenewal.disabled`
+  instead of keeping an in-memory workaround: the **Remote renewal** toggle
+  shows **off** and cannot be turned back on for that session, the row shows
+  "Turned off for this session. Sign in again to turn it on." next to
+  **Renew** / **Log in**, automatic requests and **Ask on phone** stay off,
+  and a `disabled` refusal from `remote-renewal enable` or `session renew`
+  uses the same wording (and clears after a fresh sign-in).
+- **Settling pending remote renewals and cancel outcomes.** While a pending
+  request remains after an unreachable (69) or still-pending (75) wait or on
+  a disabled session, the row keeps the **Open request** link and **Cancel**,
+  and the app runs bounded `varlatch whoami --server <url> --json` checks
+  (60s doubling to 600s, stopping when settled, expired, or removed) so the
+  request settles without ever creating a new one. Cancelling when no
+  request is waiting (`none`, exit 0) clears the waiting row without error;
+  cancelling a request already denied (77) or expired (80) shows that
+  outcome; a stale last result no longer hides a newer pending request.
 - **Edge profile pictures.** A signed-in Edge profile now shows its account
   picture instead of a letter, with a Varlatch CLI that gives it (Edge names
   the picture `Edge Profile Picture.png`).
