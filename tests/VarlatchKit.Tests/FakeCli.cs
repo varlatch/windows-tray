@@ -45,6 +45,9 @@ public sealed class FakeCli
 
     public void SetStatus(string json) => File.WriteAllText(Path.Combine(Dir, "status.json"), json);
 
+    /// <summary>Status JSON written to <c>status.json</c> when <c>whoami</c> settles a pending request.</summary>
+    public void SetWhoamiSettleStatus(string json) => File.WriteAllText(Path.Combine(Dir, "whoami-settle-status.json"), json);
+
     public void SetProbe(string json) => File.WriteAllText(Path.Combine(Dir, "probe.json"), json);
 
     /// <summary>Variables the fake reads on every call, such as FAKE_LOGIN_RC.</summary>

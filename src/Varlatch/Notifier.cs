@@ -119,7 +119,8 @@ internal sealed class Notifier
     /// </summary>
     public void PostRenewal(RenewalResult result, bool automatic)
     {
-        if (result.Outcome is "cancelled" or "none" && !automatic) return;
+        if (result.Outcome == "none") return;
+        if (result.Outcome == "cancelled" && !automatic) return;
         // An automatic request that could not reach the server is tried again later, quietly.
         if (automatic && result.Outcome == "unreachable") return;
         var host = Sessions.Host(result.Server);

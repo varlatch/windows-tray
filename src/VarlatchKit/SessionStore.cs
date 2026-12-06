@@ -105,6 +105,9 @@ public sealed class SessionStore : ObservableObject
 
     public DateTimeOffset? LastRead { get => lastRead; private set => Set(ref lastRead, value); }
 
+    /// <summary>When the <c>status --json</c> (or <c>--probe</c>) command that produced <see cref="AllServers"/> started.</summary>
+    public DateTimeOffset? LastReadStarted { get; private set; }
+
     public Preferences Preferences { get => preferences; private set => Set(ref preferences, value); }
 
     /// <summary>Servers seen before, so "Log in" has a target after a full logout.</summary>
@@ -229,7 +232,9 @@ public sealed class SessionStore : ObservableObject
             LastRead = clock();
             return;
         }
+        var started = clock();
         var result = await cli.RunAsync(["status", "--json"], StatusTimeout);
+        LastReadStarted = started;
         LastRead = clock();
         if (!result.Succeeded)
         {
@@ -298,6 +303,7 @@ public sealed class SessionStore : ObservableObject
         if (ResolveCli() is not { } cli) return;
         Verifying = true;
         VerifyError = null;
+        var started = clock();
         var result = await cli.RunAsync(["status", "--probe", "--json"], VerifyTimeout);
         Verifying = false;
         if (!result.Succeeded)
@@ -317,6 +323,7 @@ public sealed class SessionStore : ObservableObject
         foreach (var s in document.Servers)
             if (s.Probe is { } p && !found.ContainsKey(s.Server)) found[s.Server] = new ProbeResult(p, s.CredentialId);
         Probes = found;
+        LastReadStarted = started;
         Apply(document);
     }
 

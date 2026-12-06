@@ -166,7 +166,7 @@ internal static class DebugHooks
             ["renewalRows"] = new JsonArray(store.Servers.Select(s =>
             {
                 var row = app.Renewal.Row(s, now);
-                var toggle = row.ShowToggle ? row.ToggleOn ? "on" : "off" : "hidden";
+                var toggle = !row.ShowToggle ? "hidden" : row.Disabled ? "disabled" : row.ToggleOn ? "on" : "off";
                 return (JsonNode)($"{s.Server}: waiting={row.Waiting} outcome={row.OutcomeText ?? "none"} " +
                                   $"ask={row.ShowAskOnPhone}/{row.AskOnPhoneEnabled} toggle={toggle} chainEnd={row.ChainEndPending}");
             }).ToArray()),

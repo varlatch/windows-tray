@@ -14,12 +14,13 @@ public class RemoteRenewalStatusTests
     public void Reads()
     {
         var server = StatusDocument.Parse(FakeCli.Status(FakeCli.Server("https://vl.example.com", remoteRenewal: """
-            {"enrolled":true,"pending":{"requestedAt":"2026-12-05T10:00:00Z","expiresAt":"2026-12-05T10:10:00.000Z",
+            {"enrolled":true,"disabled":true,"pending":{"requestedAt":"2026-12-05T10:00:00Z","expiresAt":"2026-12-05T10:10:00.000Z",
              "url":"https://vl.example.com/me/renewals/rr_1"},"lastOutcome":"denied","retryAfter":"2026-12-05T11:00:00Z",
              "chainEndPending":true}
             """)))!.Servers[0];
         var state = server.RemoteRenewal;
         Assert.True(state.Enrolled);
+        Assert.True(state.Disabled);
         Assert.Equal(new PendingRenewal(Dates.Date("2026-12-05T10:00:00Z"), Dates.Date("2026-12-05T10:10:00Z"),
                                         "https://vl.example.com/me/renewals/rr_1"), state.Pending);
         Assert.Equal("denied", state.LastOutcome);
@@ -32,10 +33,11 @@ public class RemoteRenewalStatusTests
     {
         var status = FakeCli.Status(
             FakeCli.Server("https://a.example.com", remoteRenewal: """{"enrolled":true,"pending":null,"lastOutcome":null,"retryAfter":null,"chainEndPending":false}"""),
-            FakeCli.Server("https://b.example.com", remoteRenewal: """{"enrolled":"yes","pending":"soon","lastOutcome":7,"retryAfter":"later","chainEndPending":1}"""),
+            FakeCli.Server("https://b.example.com", remoteRenewal: """{"enrolled":"yes","disabled":"yes","pending":"soon","lastOutcome":7,"retryAfter":"later","chainEndPending":1}"""),
             FakeCli.Server("https://c.example.com", remoteRenewal: "null"));
         var servers = StatusDocument.Parse(status)!.Servers;
-        Assert.Equal(new RemoteRenewalState(true, null, null, null, false), servers[0].RemoteRenewal);
+        Assert.Equal(new RemoteRenewalState(true, null, null, null, false, false), servers[0].RemoteRenewal);
+        Assert.False(servers[0].RemoteRenewal.Disabled);
         Assert.Equal(RemoteRenewalState.None, servers[1].RemoteRenewal);
         Assert.Equal(RemoteRenewalState.None, servers[2].RemoteRenewal);
     }
@@ -116,6 +118,8 @@ public class RenewalResultTests
     [InlineData("cancelled", null, "Renewal request cancelled")]
     [InlineData("refused", "cooldown", "The server refused the renewal: asked again too soon after a denial")]
     [InlineData("refused", "blocked", "The server refused the renewal: an administrator has blocked remote renewal")]
+    [InlineData("refused", "disabled", "Turned off for this session. Sign in again to turn it on.")]
+    [InlineData("cancelled", "disabled", "Turned off for this session. Sign in again to turn it on.")]
     [InlineData("capped", "chain-cap", "The server refused the renewal: this machine's renewals reached their maximum age")]
     [InlineData("refused", null, "The server refused the renewal")]
     [InlineData("chain-ended", null, "This machine's session was ended; sign in again")]
@@ -167,14 +171,23 @@ public class RemoteRenewalControllerTests
         Servers(FakeCli.Server(Url, expiresIn: 1, expiring: true, credentialId: credentialId, remoteRenewal: remoteRenewal))[0];
 
     private static string State(bool enrolled = true, string pending = "null", string? lastOutcome = null,
-                                string? retryAfter = null, bool chainEndPending = false) =>
-        $"{{\"enrolled\":{(enrolled ? "true" : "false")},\"pending\":{pending}," +
+                                string? retryAfter = null, bool chainEndPending = false, bool disabled = false) =>
+        $"{{\"enrolled\":{(enrolled ? "true" : "false")}" +
+        (disabled ? ",\"disabled\":true" : "") +
+        $",\"pending\":{pending}," +
         $"\"lastOutcome\":{(lastOutcome is null ? "null" : $"\"{lastOutcome}\"")}," +
         $"\"retryAfter\":{(retryAfter is null ? "null" : $"\"{retryAfter}\"")},\"chainEndPending\":{(chainEndPending ? "true" : "false")}}}";
 
     private const string Pending = """{"requestedAt":"2026-12-05T10:00:00Z","expiresAt":"2099-12-05T10:10:00Z","url":"https://vl.example.com/me/renewals/rr_1"}""";
 
+    private static string PendingJson(string id, DateTimeOffset requestedAt, DateTimeOffset? expiresAt) =>
+        $"{{\"requestedAt\":\"{requestedAt.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}\"," +
+        $"\"expiresAt\":{(expiresAt is { } e ? $"\"{e.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}\"" : "null")}," +
+        $"\"url\":\"{Url}/me/renewals/{id}\"}}";
+
     private IReadOnlyList<string> Renews => fake.Calls.Where(c => c.StartsWith("cli session renew", StringComparison.Ordinal)).ToList();
+
+    private IReadOnlyList<string> Whoamis => fake.Calls.Where(c => c.StartsWith("cli whoami", StringComparison.Ordinal)).ToList();
 
     private static async Task Until(Func<bool> done)
     {
@@ -439,6 +452,7 @@ public class RemoteRenewalControllerTests
     [InlineData("no-sign-in-method", "This session was not signed in here with the browser or a code, or an older CLI stored it. Sign in again, then turn remote renewal on.")]
     [InlineData("chain-end-pending", "An earlier sign-out is still finishing. Clean up first.")]
     [InlineData("blocked", "An administrator has blocked remote renewal on this server.")]
+    [InlineData("disabled", "Turned off for this session. Sign in again to turn it on.")]
     [InlineData("too-old", "This server is too old for remote renewal.")]
     [InlineData("agent-run", "Not available inside an agent-safe run.")]
     public async Task EnableRefusals(string mode, string message)
@@ -461,17 +475,27 @@ public class RemoteRenewalControllerTests
         var server = Expiring(State(lastOutcome: "denied"));
         controller.Evaluate([server]);
         Assert.True(controller.Row(server, now).ToggleOn);
+        Assert.True(controller.Row(server, now).ToggleEnabled);
         await controller.SetEnrolledAsync(Url, false);
         Assert.Contains($"cli session remote-renewal disable --server {Url}", fake.Calls);
-        // The CLI keeps the key, so status still says enrolled; this session
-        // shows off, offers no Ask on phone and is not asked for.
-        var row = controller.Row(Expiring(), now);
+
+        // The CLI records disabled:true in status --json (enrolled stays true).
+        var disabled = Expiring(State(enrolled: true, disabled: true));
+        var row = controller.Row(disabled, now);
         Assert.False(row.ToggleOn);
+        Assert.True(row.Disabled);
+        Assert.False(row.ToggleEnabled);
+        Assert.Equal("Turned off for this session. Sign in again to turn it on.", row.DisabledNote);
         Assert.False(row.ShowAskOnPhone);
         Assert.Null(row.ToggleMessage);
-        Assert.False(controller.ShouldAsk(Expiring(), now));
-        // A new session is the CLI's to say.
-        Assert.True(controller.Row(Expiring(credentialId: "crd_new"), now).ToggleOn);
+        Assert.False(controller.ShouldAsk(disabled, now));
+        controller.AskOnPhone(disabled);
+        Assert.Empty(Renews);
+        // A fresh sign-in clears disabled.
+        var fresh = Expiring(credentialId: "crd_new");
+        Assert.True(controller.Row(fresh, now).ToggleOn);
+        Assert.False(controller.Row(fresh, now).Disabled);
+        Assert.True(controller.Row(fresh, now).ToggleEnabled);
 
         fake.Set(new() { ["FAKE_DISABLE_RC"] = "69" });
         await controller.SetEnrolledAsync(Url, false);
@@ -530,16 +554,17 @@ public class RemoteRenewalControllerTests
     }
 
     [Fact]
-    public async Task S1_AWaitThatEndedWithoutAnOutcomeOffersAskOnPhone()
+    public async Task S1_AWaitThatEndedWithoutAnOutcomeOffersAskOnPhoneAndKeepsLink()
     {
-        fake.Set(new() { ["FAKE_RENEW"] = "unreachable" });
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
         var (controller, _) = await Controller();
         controller.Evaluate([Expiring()]);
         await Until(() => !controller.IsRunning(Url));
-        // The request stays in the CLI's journal, so status still has it.
+        // The request stays in the CLI's journal, so status still has it, with its page link and Cancel.
         var row = controller.Row(Expiring(State(pending: Pending)), now);
         Assert.False(row.Waiting);
         Assert.Equal("The server cannot be reached; the request is kept", row.OutcomeText);
+        Assert.Equal("https://vl.example.com/me/renewals/rr_1", row.WaitingUrl);
         Assert.True(row.ShowAskOnPhone);
         Assert.True(row.AskOnPhoneEnabled);
         Assert.True(row.CanCancel);
@@ -551,32 +576,69 @@ public class RemoteRenewalControllerTests
     }
 
     [Fact]
-    public async Task S2_OffThenOnSaysWhyItStaysOff()
+    public async Task StillPendingRunKeepsRequestPageLink()
     {
+        fake.Set(new() { ["FAKE_RENEW"] = "pending", ["FAKE_REQUEST_ID"] = "rr_1" });
         var (controller, _) = await Controller();
-        var server = Expiring();
-        controller.Evaluate([server]);
+        controller.Evaluate([Expiring()]);
         await Until(() => !controller.IsRunning(Url));
-        await controller.SetEnrolledAsync(Url, false);
-        // disable keeps the key: enable answers already-enrolled.
-        fake.Set(new() { ["FAKE_ENABLE"] = "already-enrolled" });
-        await controller.SetEnrolledAsync(Url, true);
-        var row = controller.Row(server, now);
-        Assert.False(row.ToggleOn);
-        Assert.Equal("Remote renewal was turned off for this session. Sign in again, then turn it on.", row.ToggleMessage);
-        Assert.False(controller.ShouldAsk(Expiring(), now + RemoteRenewalController.RetryDelay));
+        var row = controller.Row(Expiring(State(pending: Pending)), now);
+        Assert.False(row.Waiting);
+        Assert.Equal("Still waiting for approval", row.OutcomeText);
+        Assert.False(row.OutcomeIsError);
+        Assert.Equal("https://vl.example.com/me/renewals/rr_1", row.WaitingUrl);
+        Assert.True(row.CanCancel);
+        // Even before status --json includes pending, the CLI's JSON URL is kept.
+        var beforeStatus = controller.Row(Expiring(), now);
+        Assert.Equal("https://vl.example.com/me/renewals/rr_1", beforeStatus.WaitingUrl);
+        Assert.True(beforeStatus.CanCancel);
     }
 
     [Fact]
-    public void S3_AnEmptyOutcomeFallsBackOnTheExitStatus()
+    public async Task S2_DisabledRefusalUsesPlainWordingAndDropsOnFreshSignIn()
     {
-        var result = RenewalResult.From(Url, new CliResult(75, """
+        fake.Set(new() { ["FAKE_ENABLE"] = "disabled" });
+        var (controller, _) = await Controller();
+        var server = Expiring(State(enrolled: true, disabled: false));
+        controller.Evaluate([server]);
+        await Until(() => !controller.IsRunning(Url));
+        await controller.SetEnrolledAsync(Url, true);
+        var row = controller.Row(server, now);
+        Assert.Equal("Turned off for this session. Sign in again to turn it on.", row.ToggleMessage);
+        // A fresh sign-in (new credential id) drops the old session's enable refusal.
+        var fresh = Expiring(credentialId: "crd_fresh");
+        Assert.Null(controller.Row(fresh, now).ToggleMessage);
+
+        // Renew returning rule disabled uses the same wording, not generic "refused".
+        fake.Set(new() { ["FAKE_RENEW"] = "disabled" });
+        controller.AskOnPhone(fresh);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Equal("Turned off for this session. Sign in again to turn it on.", controller.Row(fresh, now).OutcomeText);
+    }
+
+    [Fact]
+    public void S3_AnEmptyOrMissingOutcomeFallsBackOnExitStatusOrStderr()
+    {
+        var empty75 = RenewalResult.From(Url, new CliResult(75, """
             {"version":1,"server":"https://vl.example.com","outcome":"","requestId":null,"url":null,"expiresAt":null,
              "credentialExpiresAt":null,"rule":null,"retryAfter":null,
              "message":"Another varlatch process is handling the renewal request for https://vl.example.com; run the command again."}
             """));
-        Assert.Equal("pending", result.Outcome);
-        Assert.Equal("Still waiting for approval", RenewalText.Outcome(result.Outcome, result.Rule, result.Detail));
+        Assert.Equal("pending", empty75.Outcome);
+        Assert.Equal("Still waiting for approval", RenewalText.Outcome(empty75.Outcome, empty75.Rule, empty75.Detail));
+
+        var missing69 = RenewalResult.From(Url, new CliResult(69, """{"version":1,"server":"https://vl.example.com"}"""));
+        Assert.Equal("unreachable", missing69.Outcome);
+        Assert.Equal("The server cannot be reached; the request is kept", RenewalText.Outcome(missing69.Outcome, missing69.Rule, missing69.Detail));
+
+        var unknownWithStderr = RenewalResult.From(Url, new CliResult(1, """{"version":1,"outcome":""}""", "varlatch: detail\nvarlatch: failed to lock journal\n"));
+        Assert.Equal("error", unknownWithStderr.Outcome);
+        Assert.Equal("Remote renewal failed: varlatch: failed to lock journal", RenewalText.Outcome(unknownWithStderr.Outcome, unknownWithStderr.Rule, unknownWithStderr.Detail));
+
+        // JSON stdout with empty stderr must not leak "}" as the detail.
+        var unknownEmptyStderr = RenewalResult.From(Url, new CliResult(1, """{"version":1,"outcome":""}""", ""));
+        Assert.Equal("error", unknownEmptyStderr.Outcome);
+        Assert.Equal("Remote renewal failed", RenewalText.Outcome(unknownEmptyStderr.Outcome, unknownEmptyStderr.Rule, unknownEmptyStderr.Detail));
     }
 
     [Fact]
@@ -628,7 +690,7 @@ public class RemoteRenewalControllerTests
         await Until(() => Renews.Count == 1);
         controller.StopAll();
         await Until(() => !controller.IsRunning(Url));
-        await Task.Delay(100);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
         Assert.Equal(0, refreshes);
     }
 
@@ -645,5 +707,501 @@ public class RemoteRenewalControllerTests
         Assert.Empty(seen.Finished);
         // Stopping never cancels the request.
         Assert.DoesNotContain(fake.Calls, c => c.Contains("--cancel", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CancelNoneClearsWaitingRowWithoutError()
+    {
+        fake.Set(new() { ["FAKE_CANCEL"] = "none" });
+        var (controller, seen) = await Controller();
+        var waiting = Servers(FakeCli.Server(Url, expiresIn: 10, remoteRenewal: State(pending: Pending)))[0];
+        // Pre-populate servers without startup renew by passing disabled/non-pending first, then evaluating.
+        controller.Evaluate([Servers(FakeCli.Server(Url, expiresIn: 10))[0]]);
+        controller.Evaluate([waiting]);
+        await controller.CancelAsync(Url);
+        Assert.Equal([$"cli session renew --remote --cancel --server {Url} --json"], Renews);
+        var (result, _) = Assert.Single(seen.Finished);
+        Assert.Equal("none", result.Outcome);
+        Assert.Equal(0, result.ExitCode);
+        // Even before status refreshes, the stale waiting row is cleared and never shown as an error.
+        var row = controller.Row(waiting, now);
+        Assert.False(row.Waiting);
+        Assert.Null(row.WaitingUrl);
+        Assert.False(row.CanCancel);
+        Assert.Null(row.OutcomeText);
+        Assert.False(row.OutcomeIsError);
+    }
+
+    [Theory]
+    [InlineData("denied", 77, "Renewal denied on the other device")]
+    [InlineData("expired", 80, "Renewal request expired before anyone approved it")]
+    public async Task CancelAlreadyDeniedOrExpiredHandledLikeRunOutcome(string outcome, int exitCode, string text)
+    {
+        fake.Set(new() { ["FAKE_CANCEL"] = outcome });
+        var (controller, seen) = await Controller();
+        var waiting = Expiring(State(pending: Pending));
+        controller.Evaluate([Servers(FakeCli.Server(Url, expiresIn: 10))[0]]);
+        controller.Evaluate([waiting]);
+        await controller.CancelAsync(Url);
+        var (result, automatic) = Assert.Single(seen.Finished);
+        Assert.False(automatic);
+        Assert.Equal(outcome, result.Outcome);
+        Assert.Equal(exitCode, result.ExitCode);
+        var row = controller.Row(Expiring(State(lastOutcome: outcome)), now);
+        Assert.False(row.Waiting);
+        Assert.Equal(text, row.OutcomeText);
+        Assert.True(row.OutcomeIsError);
+        Assert.True(row.ShowAskOnPhone);
+    }
+
+    [Fact]
+    public async Task StaleLastResultDoesNotHideNewerPendingRequest()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "deny", ["FAKE_REQUEST_ID"] = "rr_old" });
+        var (controller, _) = await Controller();
+        controller.Evaluate([Expiring()]);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Equal("Renewal denied on the other device", controller.Row(Expiring(), now).OutcomeText);
+
+        // A newer pending request arrives (different id / requested after the denial).
+        var newer = PendingJson("rr_new", now.AddSeconds(5), now.AddMinutes(10));
+        var server = Expiring(State(pending: newer, lastOutcome: "denied"));
+        var row = controller.Row(server, now.AddSeconds(5));
+        Assert.True(row.Waiting);
+        Assert.Equal($"{Url}/me/renewals/rr_new", row.WaitingUrl);
+        Assert.Null(row.OutcomeText);
+        Assert.True(row.CanCancel);
+
+        // Evaluate also prunes the stale denial on a fresh status read.
+        controller.Evaluate([server], readStartedAt: now.AddSeconds(5));
+        Assert.Null(controller.LastResult(server));
+    }
+
+    [Fact]
+    public async Task PrunesStale69ExplanationOnlyByStatusReadStartedAfterRunFinished()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var (controller, _) = await Controller();
+        var readBeforeRunFinished = now.AddSeconds(-2);
+        controller.Evaluate([Expiring()]);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Equal("The server cannot be reached; the request is kept", controller.Row(Expiring(), now).OutcomeText);
+
+        // A status read that STARTED before the 69 run finished must NOT prune the 69 explanation.
+        controller.Evaluate([Expiring()], readStartedAt: readBeforeRunFinished);
+        Assert.Equal("The server cannot be reached; the request is kept", controller.Row(Expiring(), now).OutcomeText);
+
+        // A status read that STARTED after the 69 run finished DOES prune it once pending is gone.
+        var settled = Expiring(State(lastOutcome: "denied"));
+        controller.Evaluate([settled], readStartedAt: now.AddSeconds(1));
+        Assert.Null(controller.LastResult(settled));
+        Assert.Equal("Renewal denied on the other device", controller.Row(settled, now.AddSeconds(1)).OutcomeText);
+    }
+
+    [Theory]
+    [InlineData("approved")]
+    [InlineData("denied")]
+    [InlineData("expired")]
+    public async Task WhoamiResumesAfterUnreachableAndSettlesRow(string settledOutcome)
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
+        var pendingServer = Expiring(State(pending: pending));
+        var store = new SessionStore(new Preferences(cliPath: FakeCli.ScriptPath), fake.System(), clock: () => now);
+        controller.NeedsRefresh += () => _ = store.RefreshAsync();
+        store.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SessionStore.AllServers))
+                controller.Evaluate(store.Servers, store.LastReadStarted);
+        };
+
+        // Start with the pending request in status.json, so startup --wait runs and ends 69.
+        fake.SetStatus(FakeCli.Status(FakeCli.Server(Url, expiresIn: 1, expiring: true, credentialId: "crd_x",
+                                                     remoteRenewal: State(pending: pending))));
+        await store.RefreshAsync();
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Single(Renews);
+        Assert.Empty(Whoamis);
+
+        // Configure whoami to settle status.json into the target outcome on its first call.
+        var settledStatus = settledOutcome == "approved"
+            ? FakeCli.Status(FakeCli.Server(Url, expiresIn: 10, expiring: false, credentialId: "crd_new",
+                                            remoteRenewal: State(lastOutcome: "approved")))
+            : FakeCli.Status(FakeCli.Server(Url, expiresIn: 1, expiring: true, credentialId: "crd_x",
+                                            remoteRenewal: State(lastOutcome: settledOutcome)));
+        fake.SetWhoamiSettleStatus(settledStatus);
+
+        // Before 60s, no whoami runs.
+        now = now.AddSeconds(30);
+        controller.Tick();
+        Assert.Empty(Whoamis);
+
+        // At 60s, whoami runs (never a second session renew --remote), settles status.json, and refreshes.
+        now = now.AddSeconds(31);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        await Until(() => store.Servers.Count == 1 && store.Servers[0].RemoteRenewal.Pending is null);
+
+        Assert.Single(Renews);
+        Assert.Equal([$"cli whoami --server {Url} --json"], Whoamis);
+        var finalServer = store.Servers[0];
+        var row = controller.Row(finalServer, now);
+        Assert.False(row.Waiting);
+        Assert.Null(row.WaitingUrl);
+        Assert.False(row.CanCancel);
+        var expected = settledOutcome switch
+        {
+            "approved" => "Renewed from another device",
+            "denied" => "Renewal denied on the other device",
+            _ => "Renewal request expired before anyone approved it",
+        };
+        Assert.Equal(expected, row.OutcomeText);
+
+        // Once settled, further ticks do not run whoami again.
+        now = now.AddMinutes(5);
+        controller.Tick();
+        Assert.Single(Whoamis);
+    }
+
+    [Fact]
+    public async Task DisabledServerWithPendingNeverRunsRenewAndResumesWithWhoamiAndBacksOff()
+    {
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_dis", now.AddSeconds(-5), now.AddMinutes(30));
+        var disabledPending = Expiring(State(enrolled: true, disabled: true, pending: pending));
+
+        // Startup with disabled + pending MUST NOT run session renew --remote; runs whoami immediately.
+        controller.Evaluate([disabledPending], readStartedAt: now);
+        Assert.Empty(Renews);
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.Equal([$"cli whoami --server {Url} --json"], Whoamis);
+        var row = controller.Row(disabledPending, now);
+        Assert.True(row.Waiting);
+        Assert.Equal($"{Url}/me/renewals/rr_dis", row.WaitingUrl);
+        Assert.True(row.CanCancel);
+        Assert.False(row.ShowAskOnPhone);
+        Assert.True(row.Disabled);
+        Assert.Equal("Turned off for this session. Sign in again to turn it on.", row.DisabledNote);
+
+        // Backoff: 60s -> 120s -> 240s -> 480s -> 600s.
+        now = now.AddSeconds(59);
+        controller.Tick();
+        Assert.Single(Whoamis);
+        now = now.AddSeconds(1); // +60s
+        controller.Tick();
+        await Until(() => Whoamis.Count == 2 && !controller.IsResuming(Url));
+
+        now = now.AddSeconds(119);
+        controller.Tick();
+        Assert.Equal(2, Whoamis.Count);
+        now = now.AddSeconds(1); // +120s
+        controller.Tick();
+        await Until(() => Whoamis.Count == 3 && !controller.IsResuming(Url));
+
+        // Request id change resets the schedule.
+        var nextPending = PendingJson("rr_dis2", now, now.AddMinutes(30));
+        controller.Evaluate([Expiring(State(enrolled: true, disabled: true, pending: nextPending))], readStartedAt: now.AddSeconds(1));
+        await Until(() => Whoamis.Count == 4 && !controller.IsResuming(Url));
+
+        // Removing the server stops resuming.
+        controller.Evaluate([], readStartedAt: now.AddSeconds(2));
+        now = now.AddMinutes(20);
+        controller.Tick();
+        Assert.Equal(4, Whoamis.Count);
+        Assert.Empty(Renews);
+    }
+
+    [Fact]
+    public async Task StaleDelayedReadDoesNotTearDownWhoamiResumeAndOnlyWhoamiSettlesIt()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
+        var pendingServer = Expiring(State(pending: pending));
+        var staleReadStarted = now.AddSeconds(-10);
+
+        controller.Evaluate([pendingServer], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Single(Renews);
+
+        // A delayed status read that started BEFORE the 69 run arrives with pending:null.
+        // It must NOT prune the 69 explanation and must NOT tear down the resume schedule.
+        controller.Evaluate([Expiring()], readStartedAt: staleReadStarted);
+        Assert.Equal("The server cannot be reached; the request is kept", controller.Row(pendingServer, now).OutcomeText);
+
+        // At +60s, ONLY whoami runs (no second renew) and settles the request.
+        now = now.AddSeconds(60);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.Single(Renews);
+
+        // Fresh status read after whoami shows denied -> row settles.
+        var settled = Expiring(State(lastOutcome: "denied"));
+        controller.Evaluate([settled], readStartedAt: now.AddSeconds(1));
+        Assert.Equal("Renewal denied on the other device", controller.Row(settled, now.AddSeconds(1)).OutcomeText);
+    }
+
+    [Fact]
+    public async Task CancelReturning69WithPendingStillSetResumesViaWhoami()
+    {
+        fake.Set(new() { ["FAKE_CANCEL"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
+        var pendingServer = Expiring(State(pending: pending));
+        // Skip startup wait with an already-live read, then show pending.
+        controller.Evaluate([Servers(FakeCli.Server(Url, expiresIn: 10))[0]], readStartedAt: now);
+        controller.Evaluate([pendingServer], readStartedAt: now.AddSeconds(1));
+
+        await controller.CancelAsync(Url);
+        Assert.Equal([$"cli session renew --remote --cancel --server {Url} --json"], Renews);
+
+        // Status still has pending after Cancel returned 69; at +60s whoami resumes it.
+        now = now.AddSeconds(2);
+        controller.Evaluate([pendingServer], readStartedAt: now);
+        Assert.Empty(Whoamis);
+
+        now = now.AddSeconds(60);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+        Assert.Single(Renews);
+
+        // Settled as approved after whoami.
+        var approved = Servers(FakeCli.Server(Url, expiresIn: 10, credentialId: "crd_new", remoteRenewal: State(lastOutcome: "approved")))[0];
+        controller.Evaluate([approved], readStartedAt: now.AddSeconds(1));
+        Assert.Equal("Renewed from another device", controller.Row(approved, now.AddSeconds(1)).OutcomeText);
+    }
+
+    [Fact]
+    public async Task DisableFailingDuringATickSkipsWithoutTearingDownSchedule()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
+        var pendingServer = Expiring(State(pending: pending));
+        controller.Evaluate([pendingServer], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // Start a slow Disable that will fail with 69.
+        fake.Set(new() { ["FAKE_DISABLE_RC"] = "69", ["FAKE_DISABLE_SLEEP"] = "1" });
+        var disabling = controller.SetEnrolledAsync(Url, false);
+        Assert.Contains(Url, controller.Toggling);
+
+        // Tick at +60s while Disable is running: MUST skip (no whoami yet) and NOT tear down schedule.
+        now = now.AddSeconds(60);
+        controller.Tick();
+        Assert.Empty(Whoamis);
+
+        await disabling;
+        Assert.DoesNotContain(Url, controller.Toggling);
+
+        // Next tick after Disable failed: schedule is intact, so whoami runs now.
+        now = now.AddSeconds(1);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+    }
+
+    [Fact]
+    public async Task Unreachable69WithNullUrlRemembersPendingSeenDuringWaitThenShowsDenied()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable-no-url", ["FAKE_RENEW_SLEEP"] = "1" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_seen", now, now.AddMinutes(10));
+
+        // Start --wait before status has pending.
+        controller.Evaluate([Expiring()], readStartedAt: now);
+        Assert.True(controller.IsRunning(Url));
+
+        // While --wait is running, status --json reports the pending request (id + url).
+        now = now.AddSeconds(1);
+        controller.Evaluate([Expiring(State(pending: pending))], readStartedAt: now);
+
+        // --wait finishes 69 with requestId:null, url:null.
+        await Until(() => !controller.IsRunning(Url));
+
+        // Even with pending temporarily absent from status, the remembered URL + Cancel stay on the row.
+        var after69 = controller.Row(Expiring(), now);
+        Assert.Equal("The server cannot be reached; the request is kept", after69.OutcomeText);
+        Assert.Equal($"{Url}/me/renewals/rr_seen", after69.WaitingUrl);
+        Assert.True(after69.CanCancel);
+
+        // A denial recorded elsewhere arrives on a fresh status read -> row shows denied.
+        var denied = Expiring(State(lastOutcome: "denied"));
+        controller.Evaluate([denied], readStartedAt: now.AddSeconds(2));
+        var row = controller.Row(denied, now.AddSeconds(2));
+        Assert.Equal("Renewal denied on the other device", row.OutcomeText);
+        Assert.True(row.OutcomeIsError);
+        Assert.Null(row.WaitingUrl);
+        Assert.False(row.CanCancel);
+    }
+
+    [Fact]
+    public async Task CancelIsNotBlockedByRunningWhoami()
+    {
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_CANCEL"] = "cancelled" });
+        var (controller, seen) = await Controller();
+        var pending = PendingJson("rr_hang", now.AddSeconds(-5), now.AddMinutes(10));
+        controller.Evaluate([Expiring(State(enrolled: true, disabled: true, pending: pending))], readStartedAt: now);
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 1);
+
+        // Cancel stops the hanging whoami first and finishes promptly.
+        var cancelTask = controller.CancelAsync(Url);
+        var finished = await Task.WhenAny(cancelTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(cancelTask, finished);
+        await cancelTask;
+        Assert.False(controller.IsResuming(Url));
+        Assert.Equal("cancelled", Assert.Single(seen.Finished).Result.Outcome);
+    }
+
+    [Fact]
+    public async Task FinalPreExpiryAttemptCountsOnlyWhenActuallyMadeAndStopsAtExpiry()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_exp" });
+        var (controller, _) = await Controller();
+        var expiresAt = now.AddMinutes(10);
+        var pending = PendingJson("rr_exp", now, expiresAt);
+        var pendingServer = Expiring(State(pending: pending));
+        controller.Evaluate([pendingServer], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // 1st at +1m, 2nd at +3m, 3rd at +7m -> +7m + 8m = +15m >= +10m, so final pre-expiry scheduled at +9m45s.
+        now = now.AddMinutes(1);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
+
+        now = now.AddMinutes(2);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 2 && !controller.IsResuming(Url));
+
+        now = now.AddMinutes(4);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 3 && !controller.IsResuming(Url));
+
+        // At +9m45s (final pre-expiry slot), Disable is running so the tick SKIPS.
+        fake.Set(new() { ["FAKE_DISABLE_RC"] = "69", ["FAKE_DISABLE_SLEEP"] = "1" });
+        var disabling = controller.SetEnrolledAsync(Url, false);
+        now = expiresAt - RemoteRenewalController.PreExpiryLead;
+        controller.Tick();
+        Assert.Equal(3, Whoamis.Count); // Skipped: must NOT count as made.
+
+        await disabling;
+
+        // Still before expiry (+9m50s): final pre-expiry attempt is ACTUALLY made now.
+        now = expiresAt - TimeSpan.FromSeconds(10);
+        controller.Tick();
+        await Until(() => Whoamis.Count == 4 && !controller.IsResuming(Url));
+
+        // Another tick before expiry (+9m55s): already made, must not run a 5th time.
+        now = expiresAt - TimeSpan.FromSeconds(5);
+        controller.Tick();
+        Assert.Equal(4, Whoamis.Count);
+
+        // At/after expiry: stops.
+        now = expiresAt.AddSeconds(1);
+        controller.Tick();
+        Assert.Equal(4, Whoamis.Count);
+    }
+
+    [Fact]
+    public async Task StartUpNeverRunsRenewAfter69OrForDisabledServer()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
+        var invocation = fake.Invocation();
+        var controller = new RemoteRenewalController(() => invocation, () => now);
+        await controller.CheckCapabilityAsync(new ReleaseVersion(0, 58, 0));
+
+        // Manual AskOnPhone ends 69 before the first Evaluate (startup).
+        controller.AskOnPhone(Expiring());
+        await Until(() => !controller.IsRunning(Url));
+        Assert.Single(Renews);
+
+        var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
+        // Startup Evaluate sees pending after 69: MUST NOT start a second renew --remote.
+        controller.Evaluate([Expiring(State(pending: pending))], readStartedAt: now);
+        Assert.Single(Renews);
+    }
+
+    [Fact]
+    public async Task UserActionsStopRunningWhoamiFirstAndKeepSchedule()
+    {
+        // 1. Disable stops a hanging whoami first (kill + wait), then runs disable.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_DISABLE_RC"] = "69" });
+        var busy = false;
+        var invocation = fake.Invocation();
+        var controller = new RemoteRenewalController(() => invocation, () => now, _ => busy);
+        await controller.CheckCapabilityAsync(new ReleaseVersion(0, 58, 0));
+
+        var pending = PendingJson("rr_one", now.AddSeconds(-5), now.AddMinutes(10));
+        var disabledPending = Expiring(State(enrolled: true, disabled: true, pending: pending));
+        controller.Evaluate([disabledPending], readStartedAt: now);
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 1);
+
+        var disableTask = controller.SetEnrolledAsync(Url, false);
+        var finished = await Task.WhenAny(disableTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(disableTask, finished);
+        await disableTask;
+        Assert.False(controller.IsResuming(Url));
+        Assert.Contains($"cli session remote-renewal disable --server {Url}", fake.Calls);
+
+        // 2. Enable also stops a hanging whoami first.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_ENABLE"] = "disabled" });
+        controller.Tick();
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 2);
+        var enableTask = controller.SetEnrolledAsync(Url, true);
+        finished = await Task.WhenAny(enableTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(enableTask, finished);
+        await enableTask;
+        Assert.False(controller.IsResuming(Url));
+
+        // 3. Clean up now stops a hanging whoami first.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600" });
+        controller.Tick();
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 3);
+        var cleanupTask = controller.CleanUpAsync();
+        finished = await Task.WhenAny(cleanupTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(cleanupTask, finished);
+        await cleanupTask;
+        Assert.False(controller.IsResuming(Url));
+        Assert.Contains("cli session cleanup --json", fake.Calls);
+
+        // 4. External Renew (StopResumeAsync + isServerBusy) stops hanging whoami and skips while busy without losing schedule.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600" });
+        controller.Tick();
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 4);
+        busy = true;
+        var stopTask = controller.StopResumeAsync(Url);
+        finished = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Same(stopTask, finished);
+        await stopTask;
+        Assert.False(controller.IsResuming(Url));
+        controller.Tick();
+        Assert.Equal(4, Whoamis.Count); // Skipped while busy.
+        busy = false;
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "0" });
+        controller.Tick();
+        await Until(() => Whoamis.Count == 5 && !controller.IsResuming(Url)); // Schedule kept!
+    }
+
+    [Fact]
+    public async Task AskOnPhoneStopsRunningWhoamiBeforeStartingWait()
+    {
+        fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_ask" });
+        var (controller, _) = await Controller();
+        var pending = PendingJson("rr_ask", now.AddSeconds(-5), now.AddMinutes(10));
+        var server = Expiring(State(pending: pending));
+        controller.Evaluate([server], readStartedAt: now);
+        await Until(() => !controller.IsRunning(Url));
+
+        // Start a hanging whoami at +60s.
+        fake.Set(new() { ["FAKE_WHOAMI_SLEEP"] = "600", ["FAKE_RENEW"] = "approve" });
+        now = now.AddSeconds(60);
+        controller.Tick();
+        await Until(() => controller.IsResuming(Url) && Whoamis.Count == 1);
+
+        // Ask on phone kills + waits for whoami, then starts session renew --remote --wait.
+        controller.AskOnPhone(server);
+        await Until(() => !controller.IsResuming(Url) && !controller.IsRunning(Url) && Renews.Count == 2);
+        Assert.False(controller.IsResuming(Url));
+        Assert.Equal(2, Renews.Count);
     }
 }

@@ -17,6 +17,7 @@ internal sealed class AppController
 
     private DispatcherQueue dispatcher = null!;
     private DispatcherQueueTimer? releaseTimer;
+    private DispatcherQueueTimer? resumeTimer;
     private FileSystemWatcher? settingsWatcher;
     private bool quitting;
 
@@ -60,7 +61,7 @@ internal sealed class AppController
         Store = new SessionStore(preferences, SystemContext.Current(), AppPaths.StateDirectory);
         SignIn = new SignInController(() => Store.ResolveCli());
         Browser = new BrowserController(() => Store.ResolveCli(), OpenWithWindows, AppPaths.StateDirectory);
-        Renewal = new RemoteRenewalController(() => Store.ResolveCli());
+        Renewal = new RemoteRenewalController(() => Store.ResolveCli(), isServerBusy: IsServerBusy);
         Panel = new PanelWindow(this);
         Tray = new TrayIcon();
         Tray.Clicked += () => TogglePanel();
@@ -105,7 +106,7 @@ internal sealed class AppController
         Store.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(SessionStore.CliVersion)) _ = Renewal.CheckCapabilityAsync(Store.CliVersion);
-            else if (e.PropertyName == nameof(SessionStore.AllServers)) Renewal.Evaluate(Store.Servers);
+            else if (e.PropertyName == nameof(SessionStore.AllServers)) Renewal.Evaluate(Store.Servers, Store.LastReadStarted);
         };
         IReadOnlyList<string> browserServers = [];
         Store.PropertyChanged += (_, e) =>
@@ -147,6 +148,13 @@ internal sealed class AppController
         releaseTimer.Tick += (_, _) => CheckReleases(ReleaseRules.BackgroundMaxAge);
         releaseTimer.Start();
         After(TimeSpan.FromSeconds(3), () => CheckReleases(ReleaseRules.BackgroundMaxAge));
+
+        // Level-triggered tick for bounded `whoami` resume checks while a
+        // remote renewal request stays pending.
+        resumeTimer = dispatcher.CreateTimer();
+        resumeTimer.Interval = TimeSpan.FromSeconds(15);
+        resumeTimer.Tick += (_, _) => Renewal.Tick();
+        resumeTimer.Start();
 
         WatchSettings();
         DebugHooks.Install(this);
@@ -387,8 +395,29 @@ internal sealed class AppController
 
     // Actions
 
+    private bool IsServerBusy(string server) =>
+        LoggingOut.Contains(server)
+        || (SignIn.State is SignInState.Browser b && b.Server == server)
+        || (SignIn.State is SignInState.Device d && d.Server == server);
+
     /// <summary>Signs in to <paramref name="server"/> in the browser (renewing is the same). While a sign-in waits, opens its link again.</summary>
     public void SignInTo(string server)
+    {
+        if (Renewal.IsResuming(server))
+        {
+            _ = StopResumeThenSignIn();
+            return;
+        }
+        StartSignIn(server);
+
+        async Task StopResumeThenSignIn()
+        {
+            await Renewal.StopResumeAsync(server);
+            Post(() => StartSignIn(server));
+        }
+    }
+
+    private void StartSignIn(string server)
     {
         // The link again, in the browser chosen for the server that sign-in is for.
         if (SignIn.SignIn(server, Store.Preferences.TtlArguments) is { } link && SignIn.State is SignInState.Browser pending)
@@ -416,7 +445,13 @@ internal sealed class AppController
     public void SignInFromAnotherDevice(string server)
     {
         if (!DeviceSignIn) return;
-        _ = SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
+        _ = Run();
+
+        async Task Run()
+        {
+            await Renewal.StopResumeAsync(server);
+            await SignIn.SignInFromAnotherDeviceAsync(server, Store.Preferences.TtlArguments);
+        }
     }
 
     public void CancelSignIn() => SignIn.Cancel();
@@ -429,6 +464,7 @@ internal sealed class AppController
 
         async Task Run()
         {
+            await Renewal.StopResumeAsync(server);
             var (succeeded, message) = await Store.LogoutAsync(server);
             LoggingOut.Remove(server);
             Announce();
@@ -536,6 +572,7 @@ internal sealed class AppController
         Renewal?.StopAll();
         Store?.Stop();
         releaseTimer?.Stop();
+        resumeTimer?.Stop();
         settingsWatcher?.Dispose();
         Panel?.Close();
         settingsWindow?.Close();

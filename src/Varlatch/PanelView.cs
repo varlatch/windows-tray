@@ -554,7 +554,9 @@ internal sealed class SessionRow
         askOnPhone.Visibility = !loggingOut && remote.ShowAskOnPhone ? Visibility.Visible : Visibility.Collapsed;
         askOnPhone.IsEnabled = remote.AskOnPhoneEnabled;
         ToolTipService.SetToolTip(askOnPhone, remote.AskOnPhoneNote ?? "Ask for more time on another device, such as your phone");
-        var spoken = remote.Waiting ? ", " + RenewalText.Waiting : remote.OutcomeText is { } said ? ", " + said : "";
+        var spoken = remote.Waiting ? ", " + RenewalText.Waiting
+            : remote.OutcomeText is { } said ? ", " + said
+            : remote.DisabledNote is { } disabled ? ", " + disabled : "";
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Root, $"{host.Text}, {detail.Text}{probe.Text}{spoken}");
     }
 
@@ -582,11 +584,13 @@ internal sealed class SessionRow
                 {
                     Text = on ? "Remote renewal: on" : "Remote renewal: off",
                     IsChecked = on,
-                    IsEnabled = !remote.ToggleBusy,
+                    IsEnabled = remote.ToggleEnabled,
                 };
-                ToolTipService.SetToolTip(toggle, on
-                    ? "Stop this session's requests from another device"
-                    : "Let this session ask for more time from your phone");
+                ToolTipService.SetToolTip(toggle, remote.Disabled
+                    ? RenewalText.Disabled
+                    : on
+                        ? "Stop this session's requests from another device"
+                        : "Let this session ask for more time from your phone");
                 toggle.Click += (_, _) => app.SetRemoteRenewal(server.Server, !on);
                 menu.Items.Add(new MenuFlyoutSeparator());
                 menu.Items.Add(toggle);
@@ -620,12 +624,16 @@ internal sealed class RenewalLines
     private readonly TextBlock waitingText = Caption(RenewalText.Waiting);
     private readonly HyperlinkButton cancel;
     private readonly ProgressRing cancelling = Spinner(12);
+    private readonly Grid outcomeLine = new() { ColumnSpacing = 4 };
     private readonly TextBlock outcome = Caption("");
+    /// <summary>Opens the request page for a request a run left waiting in the CLI's journal.</summary>
+    private readonly HyperlinkButton openRequest;
     /// <summary>Cancel for a request a run left waiting in the CLI's journal.</summary>
     private readonly HyperlinkButton cancelLeft;
     private readonly StackPanel confirm = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly HyperlinkButton confirmLink;
     private readonly HyperlinkButton stop;
+    private readonly TextBlock disabledNote = Caption("");
     private readonly TextBlock toggleMessage = Caption("", error: true);
     private readonly StackPanel chain = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly HyperlinkButton cleanUp;
@@ -654,13 +662,19 @@ internal sealed class RenewalLines
 
         outcome.TextWrapping = TextWrapping.Wrap;
         outcome.VerticalAlignment = VerticalAlignment.Center;
+        openRequest = Link("Open request", () =>
+        {
+            if (waitingUrl is { } page) app.OpenRenewalPage(server(), page);
+        }, "Open the request page");
         cancelLeft = Link("Cancel", () => app.CancelRenewal(server()), "Cancel the request still waiting");
-        var outcomeLine = new Grid { ColumnSpacing = 4 };
+        var outcomeActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        outcomeActions.Children.Add(openRequest);
+        outcomeActions.Children.Add(cancelLeft);
         outcomeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         outcomeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         outcomeLine.Children.Add(outcome);
-        Grid.SetColumn(cancelLeft, 1);
-        outcomeLine.Children.Add(cancelLeft);
+        Grid.SetColumn(outcomeActions, 1);
+        outcomeLine.Children.Add(outcomeActions);
         Root.Children.Add(outcomeLine);
 
         confirmLink = Link(RenewalText.ConfirmEnrollment, () =>
@@ -672,6 +686,8 @@ internal sealed class RenewalLines
         confirm.Children.Add(confirmLink);
         confirm.Children.Add(stop);
         Root.Children.Add(confirm);
+        disabledNote.TextWrapping = TextWrapping.Wrap;
+        Root.Children.Add(disabledNote);
         toggleMessage.TextWrapping = TextWrapping.Wrap;
         Root.Children.Add(toggleMessage);
 
@@ -715,20 +731,28 @@ internal sealed class RenewalLines
         cancelling.Visibility = Shown(row.Cancelling);
         cancelling.IsActive = row.Cancelling;
 
+        var showOpenRequest = !row.Waiting && !row.Cancelling && waitingUrl is not null;
+        var showCancelLeft = row.CanCancel && !row.Waiting;
         outcome.Text = row.OutcomeText is { } said
             ? said + (row.AskOnPhoneNote is { } note ? ". " + note : "")
             : "";
         outcome.Style = Style(row.OutcomeIsError ? "VarlatchErrorText" : "VarlatchCaptionText");
         outcome.TextWrapping = TextWrapping.Wrap;
         outcome.Visibility = Shown(row.OutcomeText is not null);
-        cancelLeft.Visibility = Shown(row.CanCancel && !row.Waiting);
+        openRequest.Visibility = Shown(showOpenRequest);
+        cancelLeft.Visibility = Shown(showCancelLeft);
+        outcomeLine.Visibility = Shown(row.OutcomeText is not null || showOpenRequest || showCancelLeft);
 
         confirmUrl = row.ConfirmUrl;
         confirm.Visibility = Shown(row.ToggleBusy && confirmUrl is not null);
         ((TextBlock)confirmLink.Content).Text = RenewalText.ConfirmEnrollment
             + (row.ConfirmExpiresAt is { } at && at > now ? $" (expires in {Math.Max(1, (int)(at - now).TotalMinutes)}m)" : "");
-        toggleMessage.Text = row.ToggleMessage ?? "";
-        toggleMessage.Visibility = Shown(row.ToggleMessage is not null);
+        var showDisabled = row.DisabledNote is not null && row.DisabledNote != row.OutcomeText;
+        disabledNote.Text = showDisabled ? row.DisabledNote! : "";
+        disabledNote.Visibility = Shown(showDisabled);
+        var showToggleMessage = row.ToggleMessage is not null && row.ToggleMessage != row.DisabledNote;
+        toggleMessage.Text = showToggleMessage ? row.ToggleMessage! : "";
+        toggleMessage.Visibility = Shown(showToggleMessage);
 
         chain.Visibility = Shown(row.ChainEndPending);
         cleanUp.Visibility = Shown(row.CanCleanUp);

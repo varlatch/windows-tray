@@ -30,16 +30,24 @@
 //   FAKE_SET_FAIL     set: `browser set` and `unset` are refused
 //   FAKE_NO_SESSION   set: act like a CLI from before `session` (remote renewal)
 //   FAKE_RENEW        how `session renew --remote` ends: approve (default) |
-//                     deny | expire | refuse | pending | unreachable | lapsed |
-//                     chain-ended | sign-in-again | not-enrolled | crash | hang
+//                     deny | expire | refuse | disabled | pending |
+//                     unreachable | unreachable-no-url | lapsed | chain-ended |
+//                     sign-in-again | not-enrolled | crash | hang
 //   FAKE_RENEW_SLEEP  seconds it waits first (default 0)
+//   FAKE_REQUEST_ID   request id in renew JSON (default rr_test)
 //   FAKE_RULE         the refusal's rule; FAKE_RETRY_AFTER its retryAfter
-//   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | approved | none
+//   FAKE_CANCEL       how `--cancel` ends: cancelled (default) | approved |
+//                     denied | expired | none | unreachable | disabled
 //   FAKE_ENABLE       how `remote-renewal enable` ends: confirm (default) |
 //                     expire | hang | token-entry | oidc-entry |
 //                     no-sign-in-method | chain-end-pending | blocked |
-//                     too-old | agent-run | already-enrolled
+//                     disabled | too-old | agent-run | already-enrolled
 //   FAKE_DISABLE_RC   `remote-renewal disable`'s exit status (default 0)
+//   FAKE_DISABLE_SLEEP seconds `remote-renewal disable` waits first (default 0)
+//   FAKE_WHOAMI_RC    `whoami`'s exit status (default 0)
+//   FAKE_WHOAMI_SLEEP seconds `whoami` waits first (default 0)
+//   FAKE_WHOAMI_SETTLE_ON  call number on which `whoami` replaces status.json
+//                          with whoami-settle-status.json (default 1)
 //   FAKE_CLEANUP_RC   `session cleanup`'s exit status (default 0)
 //   FAKE_CLEANUP_ANSWER  its chain end answer for https://vl.example.com
 "use strict";
@@ -101,6 +109,8 @@ async function main() {
       return browser();
     case "session":
       return session();
+    case "whoami":
+      return whoami();
     case "status": {
       if (set("FAKE_NO_STATUS")) {
         err("Usage: varlatch <command> [options]");
@@ -184,12 +194,13 @@ async function session() {
     err("varlatch: unknown command session");
     return 64;
   }
-  const page = `${server || "https://vl.example.com"}/me/renewals/rr_test`;
+  const reqId = vars.FAKE_REQUEST_ID || "rr_test";
+  const page = `${server || "https://vl.example.com"}/me/renewals/${reqId}`;
   const renewal = (outcome, code, extra = {}) => {
     out(json({
       server: server || "https://vl.example.com",
       outcome,
-      requestId: "rr_test",
+      requestId: reqId,
       url: page,
       expiresAt: null,
       credentialExpiresAt: null,
@@ -205,8 +216,16 @@ async function session() {
       switch (vars.FAKE_CANCEL || "cancelled") {
         case "approved":
           return renewal("approved", 0);
+        case "denied":
+          return renewal("denied", 77);
+        case "expired":
+          return renewal("expired", 80);
         case "none":
-          return renewal("none", 1, { requestId: null, url: null });
+          return renewal("none", 0, { requestId: null, url: null });
+        case "unreachable":
+          return renewal("unreachable", 69);
+        case "disabled":
+          return renewal("cancelled", 81, { rule: "disabled" });
       }
       return renewal("cancelled", 81);
     }
@@ -218,10 +237,19 @@ async function session() {
         return renewal("expired", 80);
       case "refuse":
         return renewal("refused", 79, { rule: vars.FAKE_RULE || "cooldown", retryAfter: vars.FAKE_RETRY_AFTER || null });
+      case "disabled":
+        return renewal("refused", 79, {
+          rule: "disabled",
+          requestId: null,
+          url: null,
+          message: "Remote renewal was turned off for this session; sign in again, then turn it on.",
+        });
       case "pending":
         return renewal("pending", 75);
       case "unreachable":
         return renewal("unreachable", 69);
+      case "unreachable-no-url":
+        return renewal("unreachable", 69, { requestId: null, url: null });
       case "lapsed":
       case "chain-ended":
       case "sign-in-again":
@@ -255,6 +283,11 @@ async function session() {
         return enrollment(mode, 79);
       case "blocked":
         return enrollment("refused", 79, { rule: "blocked" });
+      case "disabled":
+        return enrollment("refused", 79, {
+          rule: "disabled",
+          message: "Remote renewal was turned off for this session; sign in again, then turn it on.",
+        });
       case "too-old":
         return enrollment("refused", 79, { message: "The server refused to enroll this machine (the server does not support remote renewal: it is older than this CLI)." });
       case "already-enrolled":
@@ -274,6 +307,7 @@ async function session() {
     return enrollment("confirmed", 0);
   }
   if (args[1] === "remote-renewal" && args[2] === "disable") {
+    await sleep(Number(vars.FAKE_DISABLE_SLEEP || 0));
     const rc = Number(vars.FAKE_DISABLE_RC || 0);
     if (rc === 69) {
       err(`${server} cannot be reached (connection refused); remote renewal is unchanged.`);
@@ -295,6 +329,29 @@ async function session() {
   }
   err("varlatch session: unknown subcommand");
   return 64;
+}
+
+async function whoami() {
+  await sleep(Number(vars.FAKE_WHOAMI_SLEEP || 0));
+  const n = Number(read("whoami-count") || 0) + 1;
+  fs.writeFileSync(path.join(dir, "whoami-count"), String(n));
+  const settleOn = Number(vars.FAKE_WHOAMI_SETTLE_ON || 1);
+  const settled = read("whoami-settle-status.json");
+  if (settled !== null && n >= settleOn) {
+    fs.writeFileSync(path.join(dir, "status.json"), settled);
+    fs.rmSync(path.join(dir, "whoami-settle-status.json"), { force: true });
+  }
+  const rc = Number(vars.FAKE_WHOAMI_RC || 0);
+  if (rc === 69) {
+    err(`${server} cannot be reached (connection refused).`);
+    return 69;
+  }
+  if (rc !== 0) {
+    err(`varlatch whoami: failed (${rc})`);
+    return rc;
+  }
+  out(json({ server: server || "https://vl.example.com", email: "user@example.com" }));
+  return 0;
 }
 
 // `varlatch browser`, as the Go CLI answers it, with the choices in files.
