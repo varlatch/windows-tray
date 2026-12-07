@@ -54,6 +54,14 @@ public sealed class FakeCli
     public void Set(Dictionary<string, string> variables) =>
         File.WriteAllText(Path.Combine(Dir, "fake.json"), JsonSerializer.Serialize(variables));
 
+    /// <summary>Releases a fake-CLI gate file (such as <c>FAKE_STATUS_GATE</c>) so blocked commands continue.</summary>
+    public void ReleaseGate(string name)
+    {
+        var path = Path.Combine(Dir, name);
+        if (File.Exists(path)) return;
+        using var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+    }
+
     /// <summary>What <c>browser list --json</c> prints.</summary>
     public void SetBrowserList(string json) => File.WriteAllText(Path.Combine(Dir, "browser-list.json"), json);
 
@@ -66,7 +74,17 @@ public sealed class FakeCli
         get
         {
             var path = Path.Combine(Dir, "opened-stdin");
-            return File.Exists(path) ? File.ReadAllText(path) : null;
+            if (!File.Exists(path)) return null;
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
         }
     }
 
@@ -79,7 +97,22 @@ public sealed class FakeCli
     private IReadOnlyList<string> Lines(string file)
     {
         var path = Path.Combine(Dir, file);
-        return File.Exists(path) ? File.ReadAllLines(path).Where(l => l.Length > 0).ToList() : [];
+        if (!File.Exists(path)) return [];
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            var lines = new List<string>();
+            while (reader.ReadLine() is { } line)
+            {
+                if (line.Length > 0) lines.Add(line);
+            }
+            return lines;
+        }
+        catch (FileNotFoundException)
+        {
+            return [];
+        }
     }
 
     public static string Status(params string[] servers) =>

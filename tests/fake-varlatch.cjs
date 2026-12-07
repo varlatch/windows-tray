@@ -20,12 +20,16 @@
 //   FAKE_VERSION      what --version reports (default 0.15.1)
 //   FAKE_NO_STATUS    set: act like a CLI from before `status`
 //   FAKE_STATUS_SLEEP seconds offline `status` waits before printing (default 0)
+//   FAKE_STATUS_GATE  filename in FAKE_VARLATCH_DIR; offline `status` waits until it exists
 //   FAKE_PROBE_SLEEP  seconds `status --probe` waits before printing (default 0)
+//   FAKE_PROBE_GATE   filename in FAKE_VARLATCH_DIR; `status --probe` waits until it exists
 //   FAKE_LOGIN_SLEEP  seconds a browser sign-in waits (default 0)
+//   FAKE_LOGIN_GATE   filename in FAKE_VARLATCH_DIR; browser sign-in waits until it exists
 //   FAKE_LOGIN_RC     its exit status (default 0)
 //   FAKE_REVOKE_FAIL  set: a sign-in reports that the old credential stayed
 //   FAKE_START_FAIL   set: `login --start` is refused
 //   FAKE_WAIT         approve | pending-once | deny | expire | hang
+//   FAKE_WAIT_GATE    filename in FAKE_VARLATCH_DIR; `login --wait` waits until it exists
 //   FAKE_LOGOUT_FAIL  set: logout fails
 //   FAKE_NO_BROWSER   set: act like a CLI from before `browser`
 //   FAKE_LIST_RC      `browser list`'s exit status (default 0)
@@ -46,6 +50,7 @@
 //                     disabled | too-old | agent-run | already-enrolled
 //   FAKE_DISABLE_RC   `remote-renewal disable`'s exit status (default 0)
 //   FAKE_DISABLE_SLEEP seconds `remote-renewal disable` waits first (default 0)
+//   FAKE_DISABLE_GATE filename in FAKE_VARLATCH_DIR; `remote-renewal disable` waits until it exists
 //   FAKE_WHOAMI_RC    `whoami`'s exit status (default 0)
 //   FAKE_WHOAMI_SLEEP seconds `whoami` waits first (default 0)
 //   FAKE_WHOAMI_SETTLE_ON  call number on which `whoami` replaces status.json
@@ -74,6 +79,18 @@ const err = (text) => process.stderr.write(text + "\n");
 // A `--json` document as the CLI prints it: indented by two spaces, version first.
 const json = (fields) => JSON.stringify({ version: 1, ...fields }, null, 2);
 const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+const waitForGate = async (name) => {
+  if (!name) return;
+  const target = path.join(dir, name);
+  const deadline = Date.now() + 60_000;
+  while (!fs.existsSync(target)) {
+    if (Date.now() >= deadline) {
+      err(`fake-varlatch: gate ${name} was not released in time`);
+      process.exit(124);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+};
 const read = (file) => {
   try {
     return fs.readFileSync(path.join(dir, file), "utf8");
@@ -124,8 +141,14 @@ async function main() {
       if (!isProbe && Number(vars.FAKE_STATUS_SLEEP || 0) > 0) {
         await sleep(Number(vars.FAKE_STATUS_SLEEP));
       }
+      if (!isProbe && vars.FAKE_STATUS_GATE) {
+        await waitForGate(vars.FAKE_STATUS_GATE);
+      }
       if (isProbe && Number(vars.FAKE_PROBE_SLEEP || 0) > 0) {
         await sleep(Number(vars.FAKE_PROBE_SLEEP));
+      }
+      if (isProbe && vars.FAKE_PROBE_GATE) {
+        await waitForGate(vars.FAKE_PROBE_GATE);
       }
       process.stdout.write(output);
       return 0;
@@ -155,6 +178,7 @@ async function main() {
     return 0;
   }
   if (mode === "wait") {
+    await waitForGate(vars.FAKE_WAIT_GATE);
     const n = Number(read("wait-count") || 0) + 1;
     fs.writeFileSync(path.join(dir, "wait-count"), String(n));
     switch (vars.FAKE_WAIT || "approve") {
@@ -186,6 +210,7 @@ async function main() {
   out("Complete passkey sign-in in your browser:");
   out(`  ${server || "https://vl.example.com"}/enroll?callback=http%3A%2F%2F127.0.0.1%3A49152%2F`);
   await sleep(Number(vars.FAKE_LOGIN_SLEEP || 0));
+  await waitForGate(vars.FAKE_LOGIN_GATE);
   const rc = Number(vars.FAKE_LOGIN_RC || 0);
   if (rc !== 0) {
     err("varlatch login: browser sign-in failed: no passkey");
@@ -318,6 +343,7 @@ async function session() {
   }
   if (args[1] === "remote-renewal" && args[2] === "disable") {
     await sleep(Number(vars.FAKE_DISABLE_SLEEP || 0));
+    await waitForGate(vars.FAKE_DISABLE_GATE);
     const rc = Number(vars.FAKE_DISABLE_RC || 0);
     if (rc === 69) {
       err(`${server} cannot be reached (connection refused); remote renewal is unchanged.`);
