@@ -807,13 +807,17 @@ public class RemoteRenewalControllerTests
         fake.Set(new() { ["FAKE_RENEW"] = "unreachable", ["FAKE_REQUEST_ID"] = "rr_1" });
         var (controller, _) = await Controller();
         var pending = PendingJson("rr_1", now.AddSeconds(-5), now.AddMinutes(10));
-        var pendingServer = Expiring(State(pending: pending));
+        var settled = new TaskCompletionSource<ServerStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
         var store = new SessionStore(new Preferences(cliPath: FakeCli.ScriptPath), fake.System(), clock: () => now);
         controller.NeedsRefresh += () => _ = store.RefreshAsync();
         store.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(SessionStore.AllServers))
-                controller.Evaluate(store.Servers, store.LastReadStarted);
+            if (e.PropertyName != nameof(SessionStore.AllServers)) return;
+            var servers = store.Servers;
+            controller.Evaluate(servers, store.LastReadStarted);
+            // The store publishes AllServers before Evaluate clears the previous waiting link.
+            if (servers.Count == 1 && servers[0].RemoteRenewal.Pending is null)
+                settled.TrySetResult(servers[0]);
         };
 
         // Start with the pending request in status.json, so startup --wait runs and ends 69.
@@ -841,11 +845,10 @@ public class RemoteRenewalControllerTests
         now = now.AddSeconds(31);
         controller.Tick();
         await Until(() => Whoamis.Count == 1 && !controller.IsResuming(Url));
-        await Until(() => store.Servers.Count == 1 && store.Servers[0].RemoteRenewal.Pending is null);
+        var finalServer = await settled.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         Assert.Single(Renews);
         Assert.Equal([$"cli whoami --server {Url} --json"], Whoamis);
-        var finalServer = store.Servers[0];
         var row = controller.Row(finalServer, now);
         Assert.False(row.Waiting);
         Assert.Null(row.WaitingUrl);
