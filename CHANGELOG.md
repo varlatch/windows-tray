@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-16)
 
 - Logged-out servers stay in the panel across restarts. Log in again
   from the panel or tray menu, or forget an address from the panel.
