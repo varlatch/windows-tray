@@ -323,12 +323,24 @@ public sealed class SessionStore : ObservableObject
         }
     }
 
-    public void Remember(IEnumerable<string> seen)
+    /// <summary>Address-only rows never participate in expiry, probes or renewal.</summary>
+    public IReadOnlyList<string> LoggedOutServers => CliState is CliState.Ready
+        ? Memory.Servers.Except(AllServers.Select(s => s.Server))
+            .Where(s => Preferences.ShowLocalhost || !Sessions.IsLocalhost(s)).ToList()
+        : [];
+
+    public void Forget(string server)
     {
-        var next = Memory.Remember(seen);
+        if (LoggedOutServers.Contains(server)) SaveMemory(Memory.Forget(server));
+    }
+
+    public void Remember(IEnumerable<string> seen) => SaveMemory(Memory.Remember(seen));
+
+    private void SaveMemory(ServerMemory next)
+    {
         if (next == Memory) return;
+        if (memoryPath is not null) next.Save(memoryPath);
         Memory = next;
-        if (memoryPath is not null) Memory.Save(memoryPath);
     }
 
     // Actions

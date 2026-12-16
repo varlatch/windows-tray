@@ -329,22 +329,33 @@ internal sealed class AppController
     {
         Panel.Hide();
         var canVerify = Store.CliState is CliState.Ready && Store.Servers.Count > 0 && !Store.Verifying;
-        var items = new List<(string, bool)?>
+        var items = new List<(string, bool)?>();
+        var actions = new Dictionary<int, Action>();
+        void Add(string text, Action action, bool enabled = true)
         {
-            ("Open Varlatch", true),
-            ("Verify sessions", canVerify),
-            null,
-            ("Settings", true),
-            null,
-            ("Quit Varlatch", true),
-        };
-        switch (Tray.ShowMenu(x, y, items, defaultIndex: 0))
-        {
-            case 0: ShowPanel(); break;
-            case 1: Verify(); break;
-            case 3: OpenSettings(); break;
-            case 5: Quit(); break;
+            actions[items.Count] = action;
+            items.Add((text, enabled));
         }
+
+        Add("Open Varlatch", ShowPanel);
+        Add("Verify sessions", Verify, canVerify);
+        items.Add(null);
+        var loggedOut = Store.LoggedOutServers;
+        foreach (var address in loggedOut)
+        {
+            var host = Sessions.Host(address).Replace("&", "&&");
+            Add($"Log in to {host}", () =>
+            {
+                if (SignIn.IsIdle && Store.LoggedOutServers.Contains(address)) SignInTo(address);
+            }, SignIn.IsIdle);
+        }
+        if (loggedOut.Count > 0) items.Add(null);
+        Add("Settings", OpenSettings);
+        items.Add(null);
+        Add("Quit Varlatch", Quit);
+
+        var selected = Tray.ShowMenu(x, y, items, defaultIndex: 0);
+        if (actions.TryGetValue(selected, out var action)) action();
     }
 
     /// <summary>The tooltip on the tray icon.</summary>

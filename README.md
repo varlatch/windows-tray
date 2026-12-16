@@ -45,13 +45,19 @@ no Node.js for it to run on, a CLI too old for `varlatch status`, or its
 error. Hovering the icon shows the same in a tooltip; a right click has
 **Open Varlatch**, **Verify sessions**, **Settings**, and **Quit Varlatch**.
 
-Each row has **Renew** (or **Log in** once expired) and **⋯** with **Open
+Each session has **Renew** (or **Log in** once expired) and **⋯** with **Open
 dashboard**, **Copy address**, and **Log out**; a right click on the row
 opens the same menu. Above them, **Verify** checks every stored credential
 with its server (`varlatch status --probe`) and puts the result on its row,
-and **Dashboard** opens your server in the browser. After a full logout,
-**Log in** still targets the last server you used. The panel closes when
+and **Dashboard** opens your server in the browser. The panel closes when
 you click elsewhere or press Esc.
+
+After logout, including from the terminal, the panel keeps a dimmed row
+for each server it has seen. Choose **Log in**, **Other device** when
+supported, or **Forget** to remove the address. Right-clicking the row
+offers the same actions. Right-clicking the tray icon also offers **Log in**
+for each logged-out server. These rows survive restarts, follow the
+localhost setting and do not affect the icon or trigger expiry alerts.
 
 Windows 11 keeps a new app's icon in the overflow menu (**^** by the
 clock), and an app cannot pin itself there. While Varlatch's icon is in
@@ -138,7 +144,7 @@ also offers **Update the CLI** to move to `varlatch.exe` without Node.js.
 With the CLI but no server known yet, the panel asks for the server's
 address (`varlatch.example.com`; `https://` is added when no scheme is
 given), and **Connect** starts the browser sign-in. **Add server** below
-the sessions, or **Other server** when logged out, opens the same form.
+the server list opens the same form, even when logged out.
 
 ## Sign in from another device
 

@@ -222,6 +222,40 @@ public class StoreActionTests
     }
 
     [Fact]
+    public async Task LoggedOutRowsSurviveRestartUntilForgottenOrSignedIn()
+    {
+        const string a = "https://a.example.com", b = "https://b.example.com";
+        var store = Store();
+        var events = new List<ExpiryEvent>();
+        store.ExpiryEvents += events.AddRange;
+        fake.SetStatus(FakeCli.Status(FakeCli.Server(a), FakeCli.Server(b)));
+        await store.RefreshAsync();
+        Assert.Empty(store.LoggedOutServers);
+        fake.SetStatus(FakeCli.Status(FakeCli.Server(b)));
+        await store.RefreshAsync();
+        Assert.Equal([a], store.LoggedOutServers);
+        Assert.Equal([b], store.Servers.Select(s => s.Server));
+        Assert.Equal(OverallState.Ok, store.Overall());
+        store.Forget(b);
+        fake.SetStatus(FakeCli.Status());
+        await store.RefreshAsync();
+        Assert.Equal(OverallState.SignedOut, store.Overall());
+        Assert.Empty(events);
+
+        var again = Store();
+        await again.RefreshAsync();
+        Assert.Equal([b, a], again.LoggedOutServers);
+        again.Forget(a);
+        var restarted = Store();
+        await restarted.RefreshAsync();
+        Assert.Equal([b], restarted.LoggedOutServers);
+        fake.SetStatus(FakeCli.Status(FakeCli.Server(b)));
+        await restarted.RefreshAsync();
+        Assert.Empty(restarted.LoggedOutServers);
+        Assert.Equal([b], restarted.Servers.Select(s => s.Server));
+    }
+
+    [Fact]
     public async Task RemembersServersAcrossLogout()
     {
         fake.SetStatus(FakeCli.Status(FakeCli.Server("http://localhost:3000"), FakeCli.Server("https://vl.example.com")));
@@ -235,7 +269,10 @@ public class StoreActionTests
         // Kept on disk for the next start.
         var again = Store();
         Assert.Equal("https://vl.example.com", again.KnownServer);
-        Assert.Equal(["http://localhost:3000", "https://vl.example.com"], again.Memory.Servers);
+        await again.RefreshAsync();
+        Assert.Equal(["https://vl.example.com"], again.LoggedOutServers);
+        again.Update(new Preferences(cliPath: FakeCli.ScriptPath, showLocalhost: true));
+        Assert.Equal(["http://localhost:3000", "https://vl.example.com"], again.LoggedOutServers);
     }
 }
 
@@ -250,8 +287,8 @@ public class ServerMemoryTests
     }
 
     [Fact]
-    public void Limited() =>
-        Assert.Equal(ServerMemory.Limit, new ServerMemory().Remember(Enumerable.Range(0, 15).Select(i => $"https://s{i}")).Servers.Count);
+    public void KeepsAddressesBeyondTen() =>
+        Assert.Equal(15, new ServerMemory().Remember(Enumerable.Range(0, 15).Select(i => $"https://s{i}")).Servers.Count);
 
     [Fact]
     public void RealDeploymentsFirst()
