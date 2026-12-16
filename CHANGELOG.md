@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Logged-out servers stay in the panel across restarts. Log in again
+  from the panel or tray menu, or forget an address from the panel.
+  The app now keeps more than ten addresses.
+
 ## 0.3.1 (2026-12-07)
 
 Needs Varlatch CLI 0.59.0 or newer for the turned-off state, `--cancel` outcomes and Edge pictures.

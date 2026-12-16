@@ -3,19 +3,15 @@ using System.Text.Json;
 namespace VarlatchKit;
 
 /// <summary>
-/// The servers seen before, newest first, so "Log in" still has a target
-/// after a full logout. Kept in <c>servers.json</c> in the app's state
-/// directory.
+/// Addresses stay in servers.json until explicitly forgotten.
 /// </summary>
 public sealed record ServerMemory
 {
-    public const int Limit = 10;
-
     public IReadOnlyList<string> Servers { get; private init; }
 
     public ServerMemory(IEnumerable<string>? servers = null)
     {
-        Servers = (servers ?? []).Take(Limit).ToList();
+        Servers = (servers ?? []).Where(s => !string.IsNullOrEmpty(s)).Distinct().ToList();
     }
 
     public bool Equals(ServerMemory? other) => other is not null && Servers.SequenceEqual(other.Servers);
@@ -23,13 +19,7 @@ public sealed record ServerMemory
     public override int GetHashCode() => Servers.Count;
 
     /// <summary><paramref name="seen"/> first, then the others still remembered.</summary>
-    public ServerMemory Remember(IEnumerable<string> seen)
-    {
-        var list = new List<string>();
-        foreach (var server in seen.Concat(Servers))
-            if (!list.Contains(server)) list.Add(server);
-        return new ServerMemory(list);
-    }
+    public ServerMemory Remember(IEnumerable<string> seen) => new(seen.Concat(Servers));
 
     public ServerMemory Forget(string server) => new(Servers.Where(s => s != server));
 

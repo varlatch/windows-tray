@@ -27,6 +27,8 @@ internal sealed class PanelView
     private readonly TextBlock versionUpdate = Text("", "VarlatchExpiringText");
     private readonly TextBlock verifyError = new() { Style = Style("VarlatchErrorText"), Margin = new Thickness(16, 2, 16, 4), IsTextSelectionEnabled = true };
     private readonly Dictionary<string, SessionRow> rows = [];
+    private readonly Dictionary<string, UIElement> loggedOutRows = [];
+    private (bool Idle, bool Device) loggedOutActions;
     private readonly Dictionary<string, UIElement> messages = [];
     private readonly PendingSignInCard pending;
     private readonly ConnectForm connect;
@@ -275,17 +277,28 @@ internal sealed class PanelView
         }
         foreach (var gone in rows.Keys.Except(servers.Select(s => s.Server)).ToList()) rows.Remove(gone);
 
-        var connectShown = app.SignIn.IsIdle && (connecting || (servers.Count == 0 && store.KnownServer is null));
-        if (servers.Count == 0 && store.KnownServer is { } known && !connectShown)
+        var loggedOut = store.LoggedOutServers;
+        var actions = (app.SignIn.IsIdle, app.DeviceSignIn);
+        if (loggedOutActions != actions)
         {
-            yield return SignedOut(known);
+            loggedOutRows.Clear();
+            loggedOutActions = actions;
         }
-        if (connectShown)
+        foreach (var gone in loggedOutRows.Keys.Except(loggedOut).ToList()) loggedOutRows.Remove(gone);
+        foreach (var address in loggedOut)
         {
-            connect.Update(cancellable: servers.Count > 0 || store.KnownServer is not null, another: servers.Count > 0);
+            if (!loggedOutRows.TryGetValue(address, out var row))
+                loggedOutRows[address] = row = LoggedOutRow(address);
+            yield return row;
+        }
+
+        var hasRows = servers.Count > 0 || loggedOut.Count > 0;
+        if (app.SignIn.IsIdle && (connecting || !hasRows))
+        {
+            connect.Update(cancellable: hasRows, another: hasRows);
             yield return connect.Root;
         }
-        else if (servers.Count > 0 && app.SignIn.IsIdle)
+        else if (hasRows && app.SignIn.IsIdle)
         {
             addServer ??= AddServerButton();
             yield return addServer;
@@ -304,28 +317,30 @@ internal sealed class PanelView
         return button;
     }
 
-    private string signedOutKey = "";
-    private UIElement? signedOutView;
-
-    private UIElement SignedOut(string known)
+    private UIElement LoggedOutRow(string address)
     {
-        var key = $"{known}:{app.SignIn.IsIdle}:{app.DeviceSignIn}";
-        if (signedOutView is not null && key == signedOutKey) return signedOutView;
-        signedOutKey = key;
-        var buttons = new List<UIElement>();
-        if (app.SignIn.IsIdle)
+        var row = new StackPanel { Spacing = 4, Margin = new Thickness(16, 6, 16, 6) };
+        var label = Caption($"{Sessions.Host(address)} · Logged out");
+        ToolTipService.SetToolTip(label, address);
+        row.Children.Add(label);
+        if (!app.SignIn.IsIdle) return row;
+
+        var buttons = Buttons(false);
+        var menu = new MenuFlyout();
+        void Add(string text, Action action)
         {
-            buttons.Add(Button("Log in", () => app.SignInTo(known), accent: true));
-            if (app.DeviceSignIn)
-                buttons.Add(Button("Other device", () => app.SignInFromAnotherDevice(known),
-                                   tip: "Approve with a passkey on another device, such as a phone"));
-            buttons.Add(Button("Other server", () =>
-            {
-                connecting = true;
-                Render();
-            }));
+            buttons.Children.Add(Button(text, action));
+            var item = new MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
         }
-        return signedOutView = Message(Glyphs.Contact, $"Not logged in to {Sessions.Host(known)}", null, false, buttons.ToArray());
+
+        Add("Log in", () => app.SignInTo(address));
+        if (app.DeviceSignIn) Add("Other device", () => app.SignInFromAnotherDevice(address));
+        Add("Forget", () => app.Store.Forget(address));
+        row.Children.Add(buttons);
+        row.ContextFlyout = menu;
+        return row;
     }
 
     private static UIElement Loading()
