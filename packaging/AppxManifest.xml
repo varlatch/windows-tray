@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPIKE (spike/msix): the MSIX manifest for a Microsoft Store build of
+  Varlatch for Windows. scripts/build-msix.ps1 fills in $IDENTITY_NAME$,
+  $PUBLISHER$, $PUBLISHER_DISPLAY_NAME$, $VERSION$ and $ARCH$; for the Store
+  they come from Partner Center (Product identity), for a local test from
+  the test certificate.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 desktop com rescap">
+
+  <Identity Name="$IDENTITY_NAME$" Publisher="$PUBLISHER$" Version="$VERSION$" ProcessorArchitecture="$ARCH$" />
+
+  <Properties>
+    <DisplayName>Varlatch</DisplayName>
+    <PublisherDisplayName>$PUBLISHER_DISPLAY_NAME$</PublisherDisplayName>
+    <Logo>Images\logo-50.png</Logo>
+    <Description>Your Varlatch sessions in the Windows notification area.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="Varlatch" Executable="Varlatch.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Varlatch" Description="Your Varlatch sessions in the Windows notification area."
+                          Square150x150Logo="Images\logo-150.png" Square44x44Logo="Images\logo-44.png" BackgroundColor="transparent">
+        <uap:DefaultTile Wide310x150Logo="Images\wide-310x150.png" Square71x71Logo="Images\logo-71.png" Square310x310Logo="Images\logo-310.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- Open at login: a packaged app cannot use the Run key (its HKCU writes are private to the package). -->
+        <desktop:Extension Category="windows.startupTask" Executable="Varlatch.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="VarlatchStartup" Enabled="true" DisplayName="Varlatch" />
+        </desktop:Extension>
+        <!-- Notification clicks: the same COM activator the unpackaged app registers in HKCU. -->
+        <desktop:Extension Category="windows.toastNotificationActivation">
+          <desktop:ToastNotificationActivation ToastActivatorCLSID="6E3B0E59-3C3F-4C2B-9C1E-1F0A6D2B7A41" />
+        </desktop:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="Varlatch.exe" Arguments="-ToastActivated" DisplayName="Varlatch notification activator">
+              <com:Class Id="6E3B0E59-3C3F-4C2B-9C1E-1F0A6D2B7A41" DisplayName="Varlatch notification activator" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

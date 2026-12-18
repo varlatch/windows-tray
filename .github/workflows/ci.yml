@@ -76,4 +76,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Release archives build
         shell: powershell
-        run: scripts/build.ps1 -Version 0.0.0
+        # SPIKE (spike/msix): -Msix also packs the Store MSIX for each runtime.
+        run: |
+          scripts/build.ps1 -Version 0.0.0 -Msix
+          Get-ChildItem dist-msix | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } | Format-Table -AutoSize
+          if ((Get-ChildItem dist-msix -Filter *.msix).Count -ne 2) { throw 'expected two MSIX packages' }
