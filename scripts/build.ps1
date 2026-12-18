@@ -15,7 +15,11 @@ The app's version; by default the latest v* tag, or 0.0.0 without one.
 param(
     [string]$Version,
     [string[]]$Runtime = @('win-x64', 'win-arm64'),
-    [string]$Out = 'dist'
+    [string]$Out = 'dist',
+    # SPIKE (spike/msix): also pack each runtime as an MSIX for the Microsoft
+    # Store, in dist-msix/ (not a release asset: the Store signs it).
+    [switch]$Msix,
+    [string]$MsixPublisher = 'CN=Varlatch Store placeholder'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +59,10 @@ try {
             "-p:Version=$Version" "-p:SourceRevision=$revision"
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $rid" }
         Get-ChildItem $publish -Filter *.pdb -Recurse | Remove-Item
+        if ($Msix) {
+            & (Join-Path $PSScriptRoot 'build-msix.ps1') -AppDir $publish -Version $Version -Arch ($rid -replace '^win-', '') `
+                -Publisher $MsixPublisher -Out (Join-Path $root "$Out-msix")
+        }
         Copy-Item scripts/uninstall.ps1 $publish
         $zip = Join-Path $dist "Varlatch-for-Windows-$Version-$rid.zip"
         Compress-Archive -Path (Join-Path $publish '*') -DestinationPath $zip -CompressionLevel Optimal
