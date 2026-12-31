@@ -201,8 +201,10 @@ machine's own key.
 - **After an outcome:** the row says how it ended (denied, expired,
   cancelled, refused and why, or that this machine has to sign in again).
   The app does not ask again on its own for that session: the CLI records
-  the outcome, and the app keeps nothing of it. **Ask on phone** asks
-  again by hand, next to **Renew** (signing in here); when the server says
+  the outcome, and the app keeps nothing of it.
+- **Ask on phone** asks by hand, next to **Renew** (signing in here). It
+  is there once the session is about to end or has ended, for as long as
+  the server lets this computer ask; when the server says
   when you may ask again, the button waits until then and says so.
 - **Finishing sign-out:** after a sign-out or a new sign-in while the
   server could not be reached, the row shows "Finishing sign-out when the

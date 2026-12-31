@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 (2026-12-31)
+
+Needs Varlatch CLI and server 0.75.0 or newer to know when a computer can no
+longer ask.
+
+- **Ask on phone is there as long as the computer can still ask.** It shows
+  from when the session is about to end, also when nothing was asked before
+  and however long ago the session ended, such as on a remembered computer
+  that was off for weeks. It goes away once the server says that this
+  computer has to sign in (Varlatch CLI with `canAsk` in `status --json`).
+  Asking by itself still stops 24 hours after the session ended.
+
 ## 0.4.0 (2026-12-16)
 
 - Logged-out servers stay in the panel across restarts. Log in again
