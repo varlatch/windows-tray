@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-31)
+
+Needs Varlatch CLI and server 0.75.0 or newer to know when a computer can no
+longer ask.
 
 - **Ask on phone is there as long as the computer can still ask.** It shows
   from when the session is about to end, also when nothing was asked before
