@@ -338,6 +338,27 @@ public class RemoteRenewalControllerTests
     }
 
     [Fact]
+    public async Task AskOnPhoneShowsWhileTheMachineCanStillAsk()
+    {
+        var (controller, _) = await Controller();
+        ServerStatus Ended(double hoursAgo, string more = "") => Servers(FakeCli.Server(Url, expiresIn: -hoursAgo, expired: true,
+            remoteRenewal: "{\"enrolled\":true" + more + "}"))[0];
+
+        // Never asked before, and off for a month: offered, not asked by itself.
+        Assert.True(controller.Row(Ended(720), now).AskOnPhoneEnabled);
+        Assert.False(controller.ShouldAsk(Ended(720), now));
+        Assert.True(controller.Row(Ended(720, ",\"canAsk\":true"), now).ShowAskOnPhone);
+        Assert.True(controller.Row(Expiring(), now).ShowAskOnPhone);
+
+        // The server said it can no longer ask, also after an earlier answer.
+        Assert.False(controller.Row(Ended(720, ",\"canAsk\":false"), now).ShowAskOnPhone);
+        Assert.False(controller.Row(Ended(1, ",\"canAsk\":false,\"lastOutcome\":\"denied\""), now).ShowAskOnPhone);
+
+        // Nothing to ask for yet.
+        Assert.False(controller.Row(Servers(FakeCli.Server(Url, remoteRenewal: Enrolled))[0], now).ShowAskOnPhone);
+    }
+
+    [Fact]
     public async Task CancelLosingToAnApproval()
     {
         fake.Set(new() { ["FAKE_CANCEL"] = "approved" });

@@ -22,8 +22,9 @@ public sealed record PendingRenewal(DateTimeOffset? RequestedAt, DateTimeOffset?
 /// <param name="RetryAfter">When the server takes a new request again.</param>
 /// <param name="ChainEndPending">An earlier sign-out or sign-in still has to end this machine's chain on the server.</param>
 /// <param name="Disabled">Remote renewal was turned off for this session; turning it back on needs a fresh sign-in.</param>
+/// <param name="CanAsk">What the server said when it last refused this session: whether it may still ask. Null until then.</param>
 public sealed record RemoteRenewalState(bool Enrolled, PendingRenewal? Pending, string? LastOutcome,
-                                        DateTimeOffset? RetryAfter, bool ChainEndPending, bool Disabled = false)
+                                        DateTimeOffset? RetryAfter, bool ChainEndPending, bool Disabled = false, bool? CanAsk = null)
 {
     public static readonly RemoteRenewalState None = new(false, null, null, null, false, false);
 
@@ -43,7 +44,8 @@ public sealed record RemoteRenewalState(bool Enrolled, PendingRenewal? Pending, 
             Text(e, "lastOutcome") is { Length: > 0 } outcome ? outcome : null,
             ServerStatus.ParseDate(Text(e, "retryAfter")),
             Flag(e, "chainEndPending"),
-            Flag(e, "disabled"));
+            Flag(e, "disabled"),
+            e.TryGetProperty("canAsk", out var ask) && ask.ValueKind is JsonValueKind.True or JsonValueKind.False ? ask.GetBoolean() : null);
     }
 
     internal static string? Text(JsonElement e, string name) =>
@@ -1824,7 +1826,10 @@ public sealed class RemoteRenewalController : ObservableObject
         var retryAfter = RetryAfter(server);
         var enrolled = Enrolled(server);
         var disabled = state.Disabled;
-        var askable = enrolled && !isRunning && !isCancelling && (outcome is not null || hasPending);
+        // Offered for a waiting request, and from when the session is about to
+        // end for as long as the server doesn't say it can no longer ask.
+        var canAsk = state.CanAsk != false && !state.ChainEndPending && server.Health(now) != SessionHealth.Ok;
+        var askable = enrolled && !isRunning && !isCancelling && (hasPending || (outcome is not null && state.CanAsk != false) || canAsk);
         var waitingForRetry = retryAfter is { } r && r > now;
         return new RenewalRow
         {
